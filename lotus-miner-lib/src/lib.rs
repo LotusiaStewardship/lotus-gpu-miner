@@ -121,6 +121,9 @@ struct StratumJob {
     share_target_le: [u8; 32],
     extranonce2_counter: u64,
     extranonce2_size: usize,
+    /// Tracks which extranonce2 the current header was built with.
+    /// Header rebuild is needed when extranonce2_counter != header_extranonce2_counter.
+    header_extranonce2_counter: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -674,6 +677,7 @@ async fn handle_stratum_line(
                     share_target_le,
                     extranonce2_counter: 0,
                     extranonce2_size,
+                    header_extranonce2_counter: 0,
                 });
                 drop(block_state);
                 let clean_str = if parsed_clean_jobs { "yes" } else { "no" };
@@ -862,32 +866,41 @@ async fn mine_some_nonces_stratum(
         return Ok(None);
     };
 
+    // Use current extranonce2 counter (increment only after exhausting 2^32 nonces)
     let extranonce2 = format_extranonce2(job.extranonce2_counter, job.extranonce2_size)?;
     let settings = server.stratum_settings.lock().await;
     let extranonce1 = settings.stratum_extranonce1.clone();
     drop(settings);
 
-    let header_vec = build_stratum_header(
-        &job.notify.coinbase1,
-        &extranonce1,
-        &extranonce2,
-        &job.notify.coinbase2,
-        &job.notify.merkle_branches,
-        &job.notify.prevhash,
-        &job.notify.version,
-        &job.notify.nbits,
-        &job.notify.ntime_hex_6b,
-        "0000000000000000",
-        Some(job.notify.block_height),
-        Some(&job.notify.epoch_hash_hex),
-        Some(&job.notify.extended_metadata_hash_hex),
-        Some(job.notify.block_size),
-    )?;
-    let header_160: [u8; 160] = header_vec
-        .as_slice()
-        .try_into()
-        .map_err(|_| eyre::eyre!("invalid header length"))?;
-    block_state.current_work = Work::from_header(header_160, job.share_target_le);
+    // Rebuild header ONLY when extranonce2 has changed since last build
+    // This happens ~every 32 iterations (at kernel_size=2^23), not every iteration
+    let need_header_rebuild = job.extranonce2_counter != job.header_extranonce2_counter;
+    
+    if need_header_rebuild {
+        let header_vec = build_stratum_header(
+            &job.notify.coinbase1,
+            &extranonce1,
+            &extranonce2,
+            &job.notify.coinbase2,
+            &job.notify.merkle_branches,
+            &job.notify.prevhash,
+            &job.notify.version,
+            &job.notify.nbits,
+            &job.notify.ntime_hex_6b,
+            "0000000000000000",
+            Some(job.notify.block_height),
+            Some(&job.notify.epoch_hash_hex),
+            Some(&job.notify.extended_metadata_hash_hex),
+            Some(job.notify.block_size),
+        )?;
+        let header_160: [u8; 160] = header_vec
+            .as_slice()
+            .try_into()
+            .map_err(|_| eyre::eyre!("invalid header length"))?;
+        block_state.current_work = Work::from_header(header_160, job.share_target_le);
+        job.header_extranonce2_counter = job.extranonce2_counter;  // Mark as synced
+    }
+
     let mut work = block_state.current_work;
     let big_nonce = server.rng.lock().await.gen();
     work.set_big_nonce(big_nonce);
@@ -909,9 +922,25 @@ async fn mine_some_nonces_stratum(
     .unwrap()?;
 
     let mut block_state = server.block_state.lock().await;
-    block_state.current_work.nonce_idx = block_state.current_work.nonce_idx.wrapping_add(1);
-    job.extranonce2_counter = job.extranonce2_counter.wrapping_add(1);
+    
+    // Increment nonce_idx for next iteration
+    let next_nonce_idx = block_state.current_work.nonce_idx.wrapping_add(1);
+    
+    // Check if we've exhausted the full 2^32 nonce space for this extranonce2
+    let searched_after = (next_nonce_idx as u64).saturating_mul(num_nonces_per_search);
+    let should_increment_extranonce2 = searched_after > u32::MAX as u64;
+    
+    if should_increment_extranonce2 {
+        // Move to next extranonce2 range after exhausting 2^32 nonces
+        job.extranonce2_counter = job.extranonce2_counter.wrapping_add(1);
+        block_state.current_work.nonce_idx = 0;
+    } else {
+        block_state.current_work.nonce_idx = next_nonce_idx;
+    }
+    
+    // Update job state (extranonce2_counter already updated if needed)
     block_state.stratum_job = Some(job.clone());
+    
     server
         .metrics_nonces
         .fetch_add(num_nonces_per_search, Ordering::AcqRel);
@@ -925,10 +954,6 @@ async fn mine_some_nonces_stratum(
             job.job_id, extranonce2, nonce_hex
         ));
         return Ok(Some((job.job_id, extranonce2, job.ntime_hex_6b, nonce_hex)));
-    }
-
-    if block_state.current_work.nonce_idx == u32::MAX {
-        block_state.current_work.nonce_idx = 0;
     }
 
     Ok(None)

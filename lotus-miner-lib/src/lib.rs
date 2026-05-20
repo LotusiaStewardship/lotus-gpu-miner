@@ -480,6 +480,7 @@ async fn run_stratum_session(server: ServerRef, stratum_url: &str) -> Result<()>
         .await?;
     server.log().debug("Sent mining.subscribe");
 
+    let mut extranonce_sub_sent = false;
     let mut authorize_sent = false;
     let mut last_outbound = std::time::Instant::now();
     loop {
@@ -507,6 +508,23 @@ async fn run_stratum_session(server: ServerRef, stratum_url: &str) -> Result<()>
                     &worker_name,
                 )
                 .await?;
+                if handshake.subscribed && !extranonce_sub_sent {
+                    // Signal Stratum V1 extranonce-change interest per protocol standard.
+                    // The server acknowledges this but never sends updates (extranonce1 is
+                    // per-session and doesn't change at runtime).
+                    let extranonce_sub = serde_json::json!({
+                        "id": req_id,
+                        "method": "mining.extranonce.subscribe",
+                        "params": []
+                    });
+                    req_id += 1;
+                    writer_half
+                        .write_all(format!("{}\n", extranonce_sub).as_bytes())
+                        .await?;
+                    extranonce_sub_sent = true;
+                    last_outbound = std::time::Instant::now();
+                    server.log().debug("Sent mining.extranonce.subscribe");
+                }
                 if handshake.subscribed && !authorize_sent {
                     let authorize_id = req_id;
                     req_id += 1;

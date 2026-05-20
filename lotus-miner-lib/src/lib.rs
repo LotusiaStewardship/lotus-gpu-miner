@@ -493,9 +493,13 @@ async fn run_stratum_session(server: ServerRef, stratum_url: &str) -> Result<()>
                 if line.len() > 8192 {
                     return Err(eyre::eyre!("stratum line exceeds 8192 bytes"));
                 }
+                let trimmed = line.trim_end();
+                if trimmed.is_empty() {
+                    continue;
+                }
                 handle_stratum_line(
                     &server,
-                    line.trim_end(),
+                    trimmed,
                     &mut pending,
                     &mut share_stats,
                     &mut handshake,

@@ -6,7 +6,7 @@ use ocl::{
 };
 use std::convert::TryInto;
 
-use crate::miner::{MiningSettings, Work};
+use crate::miner::{FoundShare, MiningSettings, Work};
 use crate::Log;
 
 #[derive(Debug, thiserror::Error)]
@@ -231,4 +231,30 @@ impl BackendMiner {
     fn num_nonces_per_search(&self, settings: &MiningSettings) -> u64 {
         settings.kernel_size as u64 * settings.inner_iter_size as u64
     }
+
+    // Stub: OpenCL path is not refactored for event-driven dispatch.
+    pub fn submit_work(
+        &mut self,
+        _settings: &MiningSettings,
+        _work: &Work,
+        _job_id: &str,
+        _extranonce2: &str,
+        _ntime: &str,
+        _on_complete: Box<dyn Fn() + Send + 'static>,
+    ) -> Result<(), MinerError> {
+        Err(MinerError::Ocl("not implemented".to_string().into()))
+    }
+
+    pub fn poll_results(&mut self, _log: &Log) -> Result<Option<FoundShare>, MinerError> {
+        Err(MinerError::Ocl("not implemented".to_string().into()))
+    }
+
+    pub fn is_busy(&self) -> bool {
+        false
+    }
+
+    pub fn set_current_job_id(&mut self, _job_id: &str) {}
+
+    #[cfg(test)]
+    pub fn wait_for_completion(&mut self) {}
 }

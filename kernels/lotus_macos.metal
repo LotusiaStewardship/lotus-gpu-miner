@@ -224,18 +224,30 @@ kernel void search(
     const device uint* partial_header [[buffer(1)]],
     device uint* output [[buffer(2)]],
     const device uint* target [[buffer(3)]],
-    uint gid [[thread_position_in_grid]]
+    uint gid [[thread_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]]
 ) {
+    // Load partial_header into threadgroup memory once per threadgroup.
+    // Saves ~83 bytes/thread of device memory bandwidth since all 256
+    // threads in the threadgroup read the same header data.
+    threadgroup uint shared_header[21];
+    if (lid == 0) {
+        for (uint i = 0; i < 21; ++i) {
+            shared_header[i] = partial_header[i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     metal::uint pow_layer[16];
     metal::uint chain_layer[8];
     metal::uint hash[8];
     
     for (uint i = 0; i < 8; ++i) {
-        chain_layer[i] = partial_header[i];
+        chain_layer[i] = shared_header[i];
     }
     
     for (uint i = 0; i < 13; ++i) {
-        pow_layer[i] = partial_header[i + 8];
+        pow_layer[i] = shared_header[i + 8];
     }
     for (uint i = 0; i < 3; ++i) {
         pow_layer[i + 13] = POW_LAYER_PAD[i];

@@ -1,10 +1,22 @@
 //! OpenCL backend for Linux/Windows GPU mining
+//!
+//! Event-driven GPU dispatch: `submit_work()` enqueues the kernel and returns
+//! immediately. A waiter thread blocks on `Queue::finish()`, reads the output
+//! buffer, and signals completion via `Arc<AtomicBool>`. `poll_results()`
+//! checks the flag non-blockingly and compares in-flight `job_id` against
+//! `current_job_id` to detect and discard stale dispatches.
 
 use ocl::{
     builders::{DeviceSpecifier, ProgramBuilder},
     Buffer, Context, Device, Kernel, Platform, Queue,
 };
-use std::convert::TryInto;
+use std::{
+    convert::TryInto,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+};
 
 use crate::miner::{FoundShare, MiningSettings, Work};
 use crate::Log;
@@ -13,6 +25,8 @@ use crate::Log;
 pub enum MinerError {
     #[error("Ocl error: {0:?}")]
     Ocl(ocl::Error),
+    #[error("Backend error: {0}")]
+    Other(String),
 }
 
 impl From<ocl::Error> for MinerError {
@@ -21,11 +35,36 @@ impl From<ocl::Error> for MinerError {
     }
 }
 
+// Output buffer indices (must match lotus_og.cl)
+const FOUND: usize = 0x80;
+const NFLAG: usize = 0x7F;
+
+/// Tracks an in-flight GPU dispatch.
+struct InFlight {
+    /// Set to `true` by the waiter thread when the GPU finishes and the
+    /// output buffer has been read back into `output_data`.
+    completed: Arc<AtomicBool>,
+    /// Output buffer contents, read by the waiter thread after GPU completion.
+    output_data: Arc<Mutex<Option<Vec<u32>>>>,
+    job_id: String,
+    extranonce2: String,
+    ntime: String,
+    /// Snapshot of the work header at submit time (needed for CPU verification).
+    header: [u8; 160],
+    /// Target hash threshold (little-endian).
+    target: [u8; 32],
+}
+
 pub struct BackendMiner {
     search_kernel: Kernel,
     header_buffer: Buffer<u32>,
     buffer: Buffer<u32>,
     target_buffer: Buffer<u32>,
+    queue: Queue,
+    in_flight: Option<InFlight>,
+    /// The job_id that the stratum loop considers active.
+    /// Compared against in_flight.job_id at poll time to detect stale dispatches.
+    current_job_id: String,
 }
 
 impl BackendMiner {
@@ -108,6 +147,9 @@ impl BackendMiner {
             buffer,
             header_buffer,
             target_buffer,
+            queue,
+            in_flight: None,
+            current_job_id: String::new(),
         })
     }
 
@@ -232,29 +274,242 @@ impl BackendMiner {
         settings.kernel_size as u64 * settings.inner_iter_size as u64
     }
 
-    // Stub: OpenCL path is not refactored for event-driven dispatch.
+    /// Submit work to the GPU for processing. Non-blocking — enqueues the
+    /// kernel, spawns a waiter thread that blocks on `Queue::finish()`, reads
+    /// the output buffer, and fires `on_complete`.
+    ///
+    /// The waiter thread pattern mirrors Metal's `add_completed_handler`
+    /// callback. `ocl::Event` is not `Send`, so we cannot use event-based
+    /// completion across threads.
     pub fn submit_work(
         &mut self,
-        _settings: &MiningSettings,
-        _work: &Work,
-        _job_id: &str,
-        _extranonce2: &str,
-        _ntime: &str,
-        _on_complete: Box<dyn Fn() + Send + 'static>,
+        settings: &MiningSettings,
+        work: &Work,
+        job_id: &str,
+        extranonce2: &str,
+        ntime: &str,
+        on_complete: Box<dyn Fn() + Send + 'static>,
     ) -> Result<(), MinerError> {
-        Err(MinerError::Ocl("not implemented".to_string().into()))
+        use sha2::Digest;
+
+        if self.in_flight.is_some() {
+            return Err(MinerError::Other(
+                "GPU is busy, cannot submit work".to_string(),
+            ));
+        }
+
+        let base_u64 = (work.nonce_idx as u64)
+            .saturating_mul(self.num_nonces_per_search(settings));
+        if base_u64 > u32::MAX as u64 {
+            return Err(MinerError::Other(
+                "Nonce base overflow".to_string(),
+            ));
+        }
+        let base = base_u64 as u32;
+
+        // Build partial header (same computation as find_nonce)
+        let mut partial_header = [0u8; 84];
+        partial_header[..52].copy_from_slice(&work.header[..52]);
+        partial_header[52..]
+            .copy_from_slice(&sha2::Sha256::digest(&work.header[52..]));
+        let mut partial_header_ints = [0u32; 21];
+        for (chunk, int) in partial_header
+            .chunks(4)
+            .zip(partial_header_ints.iter_mut())
+        {
+            *int = u32::from_be_bytes(chunk.try_into().unwrap());
+        }
+
+        // Write buffers
+        self.header_buffer
+            .write(&partial_header_ints[..])
+            .enq()
+            .map_err(MinerError::Ocl)?;
+        self.search_kernel
+            .set_arg("partial_header", &self.header_buffer)
+            .map_err(MinerError::Ocl)?;
+        self.search_kernel
+            .set_arg("output", &self.buffer)
+            .map_err(MinerError::Ocl)?;
+        self.search_kernel
+            .set_arg("offset", base)
+            .map_err(MinerError::Ocl)?;
+
+        // Write target to buffer
+        let target_u32: [u32; 8] =
+            unsafe { std::mem::transmute_copy(&work.target) };
+        self.target_buffer
+            .write(&target_u32[..])
+            .enq()
+            .map_err(MinerError::Ocl)?;
+        self.search_kernel
+            .set_arg("target", &self.target_buffer)
+            .map_err(MinerError::Ocl)?;
+
+        // Clear output buffer
+        let mut clear_vec = vec![0u32; self.buffer.len()];
+        self.buffer
+            .write(&clear_vec)
+            .enq()
+            .map_err(MinerError::Ocl)?;
+
+        // Enqueue kernel (non-blocking — just places it on the queue)
+        let cmd = self
+            .search_kernel
+            .cmd()
+            .global_work_size(settings.kernel_size);
+        unsafe {
+            cmd.enq().map_err(MinerError::Ocl)?;
+        }
+
+        // Flush to kick off execution
+        self.queue.flush().map_err(MinerError::Ocl)?;
+
+        // ── Waiter thread ──
+        // Clones the queue and buffer for use from a separate thread.
+        // Both `ocl::Queue` and `ocl::Buffer` are `Send` (they use
+        // inner `Arc`s around the core OpenCL objects).
+        let queue = self.queue.clone();
+        let output_buffer = self.buffer.clone();
+        let completed = Arc::new(AtomicBool::new(false));
+        let output_data: Arc<Mutex<Option<Vec<u32>>>> =
+            Arc::new(Mutex::new(None));
+        let completed_for_thread = completed.clone();
+        let output_data_for_thread = output_data.clone();
+
+        std::thread::Builder::new()
+            .name("ocl-gpu-waiter".into())
+            .spawn(move || {
+                // Block until all previously enqueued commands (kernel)
+                // have completed. This replaces Metal's
+                // add_completed_handler callback.
+                let _ = queue.finish();
+
+                // Read output buffer back into host memory.
+                let mut vec = vec![0u32; output_buffer.len()];
+                let _ = output_buffer.read(&mut vec).enq();
+                let _ = queue.finish(); // Ensure read completes
+
+                *output_data_for_thread.lock().unwrap() = Some(vec);
+                completed_for_thread.store(true, Ordering::Release);
+                on_complete();
+            })
+            .map_err(|e| {
+                MinerError::Other(format!(
+                    "Failed to spawn GPU waiter thread: {}",
+                    e
+                ))
+            })?;
+
+        self.in_flight = Some(InFlight {
+            completed,
+            output_data,
+            job_id: job_id.to_string(),
+            extranonce2: extranonce2.to_string(),
+            ntime: ntime.to_string(),
+            header: work.header,
+            target: work.target,
+        });
+
+        Ok(())
     }
 
-    pub fn poll_results(&mut self, _log: &Log) -> Result<Option<FoundShare>, MinerError> {
-        Err(MinerError::Ocl("not implemented".to_string().into()))
+    /// Poll for completed GPU results. Returns `Ok(None)` if the GPU is still
+    /// running, no share met the target, or the result was stale.
+    pub fn poll_results(
+        &mut self,
+        _log: &Log,
+    ) -> Result<Option<FoundShare>, MinerError> {
+        let in_flight = match self.in_flight.take() {
+            Some(ef) => ef,
+            None => return Ok(None),
+        };
+
+        // Non-blocking check — if GPU hasn't finished, put it back
+        if !in_flight.completed.load(Ordering::Acquire) {
+            self.in_flight = Some(in_flight);
+            return Ok(None);
+        }
+
+        // Stale job check: if the job changed between submit and poll,
+        // discard the in-flight results.
+        // Only enforce when current_job_id has been explicitly set (non-empty).
+        if !self.current_job_id.is_empty()
+            && in_flight.job_id != self.current_job_id
+        {
+            self.in_flight = None;
+            return Ok(None);
+        }
+
+        // Take output data from the waiter thread
+        let output_slice = match in_flight.output_data.lock().unwrap().take() {
+            Some(v) => v,
+            None => return Ok(None),
+        };
+
+        if output_slice.len() <= FOUND || output_slice[FOUND] == 0 {
+            return Ok(None);
+        }
+
+        for &nonce_val in output_slice.iter().take(NFLAG + 1) {
+            let nonce = nonce_val.swap_bytes();
+            if nonce == 0 {
+                continue;
+            }
+
+            // Reconstruct the full header with this nonce
+            let mut header = in_flight.header;
+            header[44..48].copy_from_slice(&nonce.to_le_bytes());
+
+            // CPU-side verification
+            let hash = crate::sha256::lotus_hash(&header);
+            let mut below_or_equal_target = true;
+            for (&h, &t) in hash.iter().zip(in_flight.target.iter()).rev() {
+                if h > t {
+                    below_or_equal_target = false;
+                    break;
+                }
+                if h < t {
+                    break;
+                }
+            }
+
+            if below_or_equal_target {
+                let result_nonce =
+                    u64::from_le_bytes(header[44..52].try_into().unwrap());
+                let nonce_hex = hex::encode(result_nonce.to_le_bytes());
+                return Ok(Some(FoundShare {
+                    job_id: in_flight.job_id,
+                    extranonce2: in_flight.extranonce2,
+                    ntime: in_flight.ntime,
+                    nonce_hex,
+                }));
+            }
+        }
+
+        Ok(None)
     }
 
+    /// Whether a GPU dispatch is currently in flight.
     pub fn is_busy(&self) -> bool {
-        false
+        self.in_flight.is_some()
     }
 
-    pub fn set_current_job_id(&mut self, _job_id: &str) {}
+    /// Set the active job_id. Subsequent `poll_results` calls will compare
+    /// in-flight results against this value and discard stale ones.
+    pub fn set_current_job_id(&mut self, job_id: &str) {
+        self.current_job_id = job_id.to_string();
+    }
 
+    /// Block until the current in-flight dispatch completes.
+    /// Spins on the completion flag (only used in tests).
     #[cfg(test)]
-    pub fn wait_for_completion(&mut self) {}
+    pub fn wait_for_completion(&mut self) {
+        while let Some(ref ef) = self.in_flight {
+            if ef.completed.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+    }
 }

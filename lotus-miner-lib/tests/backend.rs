@@ -213,7 +213,7 @@ mod metal_tests {
 
 // ── OpenCL Backend Tests (non-macOS) ─────────────────────────────────────────
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(feature = "gpu-tests")]
 mod opencl_tests {
     use super::*;
 

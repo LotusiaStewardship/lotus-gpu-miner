@@ -12,6 +12,8 @@ use ocl::{
 };
 use std::{
     convert::TryInto,
+    fs,
+    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -69,10 +71,29 @@ pub struct BackendMiner {
 
 impl BackendMiner {
     pub fn setup(settings: &MiningSettings) -> Result<Self, MinerError> {
-        let kernel_file = format!("kernels/{}.cl", settings.kernel_name);
+        // Load kernel source with CWD-relative path first (works for binary
+        // execution from workspace root), falling back to
+        // CARGO_MANIFEST_DIR/../kernels/ (works for tests run from package dir).
+        let kernel_name = &settings.kernel_name;
+        let kernel_src = fs::read_to_string(format!("kernels/{}.cl", kernel_name))
+            .or_else(|_| {
+                let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+                let fallback = crate_dir
+                    .parent()
+                    .unwrap_or(crate_dir)
+                    .join("kernels")
+                    .join(format!("{}.cl", kernel_name));
+                fs::read_to_string(&fallback).map_err(|e| {
+                    MinerError::Other(format!(
+                        "Failed to read kernel (tried CWD and {}): {}",
+                        fallback.display(),
+                        e
+                    ))
+                })
+            })?;
         let mut prog_builder = ProgramBuilder::new();
         prog_builder
-            .src_file(&kernel_file)
+            .src(&kernel_src)
             .cmplr_def("WORKSIZE", settings.local_work_size)
             .cmplr_def("ITERATIONS", settings.inner_iter_size);
         let platforms = Platform::list();

@@ -5,6 +5,11 @@ publish = false
 # All workspace members share the same version via workspace.package
 shared-version = true
 
+# Use workspace-level tags (v0.4.5) instead of per-crate tags
+# (lotus-miner-cli-v0.4.5).  The default tag-name template includes
+# the crate-name prefix for member crates; override it explicitly.
+tag-name = "v{{version}}"
+
 sign-commit = false
 sign-tag = false
 push-remote = "origin"

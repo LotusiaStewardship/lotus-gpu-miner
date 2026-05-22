@@ -98,7 +98,7 @@ impl BackendMiner {
             .cmplr_def("ITERATIONS", settings.inner_iter_size);
         let platforms = Platform::list();
         println!("[GPU] Backend: OpenCL");
-        println!("[GPU] Kernel: {}", kernel_file);
+        println!("[GPU] Kernel: kernels/{}.cl", kernel_name);
         println!("[GPU] Available devices:");
         for (platform_idx, platform) in platforms.iter().enumerate() {
             let platform_name = platform.name().unwrap_or_else(|_| "<invalid platform>".to_string());

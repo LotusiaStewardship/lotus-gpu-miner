@@ -2,7 +2,6 @@ name: Build
 
 on:
   push:
-    branches: ["master"]
     tags: ["v*.*.*"]
 
 env:
@@ -83,6 +82,69 @@ jobs:
         with:
           name: lotus-miner-linux-x86_64
           path: lotus-miner-linux-x86_64.zip
+          if-no-files-found: error
+
+  # -----------------------------------------------------------------------
+  # Linux arm64 — ubuntu-24.04-arm, installs OpenCL + GUI deps via apt
+  # -----------------------------------------------------------------------
+  build-linux-arm64:
+    name: Build (Linux arm64)
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Checkout bitcoinsuite (sibling)
+        run: git clone --branch master --single-branch --depth 1 https://github.com/LotusiaStewardship/bitcoinsuite.git ../bitcoinsuite
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            ocl-icd-opencl-dev opencl-headers \
+            libx11-dev libxext-dev libxrandr-dev libxinerama-dev \
+            libxcursor-dev libxi-dev libxss-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libwayland-dev libxkbcommon-dev \
+            libgl1-mesa-dev libegl1-mesa-dev \
+            pkg-config zip
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry + build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: linux-arm64-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: linux-arm64-cargo-
+
+      - name: Build lotus-miner-cli (release)
+        run: cargo build --release --package lotus-miner-cli
+
+      - name: Build lotus-miner-gui (release)
+        run: cargo build --release --package lotus-miner-gui
+
+      - name: Run tests
+        run: cargo test --workspace
+
+      - name: Package release ZIP
+        run: |
+          mkdir -p staging
+          cp target/release/lotus-miner-cli staging/
+          cp -r kernels staging/
+          cd staging
+          zip -r ../lotus-miner-linux-arm64.zip .
+
+      - name: Upload Linux arm64 release ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: lotus-miner-linux-arm64
+          path: lotus-miner-linux-arm64.zip
           if-no-files-found: error
 
   # -----------------------------------------------------------------------
@@ -178,11 +240,11 @@ jobs:
           if-no-files-found: error
 
   # -----------------------------------------------------------------------
-  # macOS — macos-latest, OpenCL / Metal provided by the system framework.
+  # macOS (x86_64) — macos-13, OpenCL / Metal provided by the system framework.
   # -----------------------------------------------------------------------
-  build-macos:
-    name: Build (macOS)
-    runs-on: macos-latest
+  build-macos-x86_64:
+    name: Build (macOS, x86_64)
+    runs-on: macos-13
 
     steps:
       - uses: actions/checkout@v6
@@ -241,22 +303,76 @@ jobs:
           if-no-files-found: error
 
   # -----------------------------------------------------------------------
+  # macOS Silicon — macos-14, OpenCL / Metal provided by the system framework.
+  # -----------------------------------------------------------------------
+  build-macos-silicon:
+    name: Build (macOS Silicon)
+    runs-on: macos-14
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Checkout bitcoinsuite (sibling)
+        run: git clone --branch master --single-branch --depth 1 https://github.com/LotusiaStewardship/bitcoinsuite.git ../bitcoinsuite
+
+      - name: Install pkg-config
+        run: brew install pkg-config
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry + build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: macos-silicon-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: macos-silicon-cargo-
+
+      - name: Build lotus-miner-cli (release)
+        run: cargo build --release --package lotus-miner-cli
+
+      - name: Build lotus-miner-gui (release)
+        run: cargo build --release --package lotus-miner-gui
+
+      - name: Run tests
+        run: cargo test --workspace
+
+      - name: Package release ZIP
+        run: |
+          mkdir -p staging
+          cp target/release/lotus-miner-cli staging/
+          cp -r kernels staging/
+          cd staging
+          zip -r ../lotus-miner-macos-silicon.zip .
+
+      - name: Upload macOS Silicon release ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: lotus-miner-macos-silicon
+          path: lotus-miner-macos-silicon.zip
+          if-no-files-found: error
+
+  # -----------------------------------------------------------------------
   # Release — runs only on version tags (v*.*.*).
-  # Downloads the three platform ZIPs built above and attaches them to a
+  # Downloads all platform ZIPs built above and attaches them to a
   # GitHub Release. No repacking needed — the ZIPs already contain the
   # correct binary + kernels/ structure at their root.
   # -----------------------------------------------------------------------
   release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-linux, build-windows, build-macos]
+    needs: [build-linux, build-windows, build-macos-x86_64, build-linux-arm64, build-macos-silicon]
     runs-on: ubuntu-latest
     permissions:
       contents: write
 
     steps:
       # merge-multiple: true flattens each artifact's subdirectory so all
-      # three ZIPs land directly in dist/ rather than dist/<artifact-name>/.
+      # platform ZIPs land directly in dist/ rather than dist/<artifact-name>/.
       - name: Download all release ZIPs
         uses: actions/download-artifact@v4
         with:
@@ -270,4 +386,6 @@ jobs:
             dist/lotus-miner-linux-x86_64.zip
             dist/lotus-miner-windows-x86_64.zip
             dist/lotus-miner-macos-x86_64.zip
+            dist/lotus-miner-linux-arm64.zip
+            dist/lotus-miner-macos-silicon.zip
           generate_release_notes: true

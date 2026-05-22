@@ -1,0 +1,73 @@
+# git-cliff configuration
+# https://git-cliff.org/docs/configuration
+
+[changelog]
+header = """
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+"""
+body = """
+{% if version %}
+## [{{ version | trim_start_matches(pat="v") }}] - {{ timestamp | date(format="%Y-%m-%d") }}
+{% else %}
+## [unreleased]
+{% endif -%}
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group | striptags | trim | upper_first }}
+{% for commit in commits %}
+- {% if commit.scope %}*({{ commit.scope }})* {% endif %}{{ commit.message | upper_first }}
+{% endfor -%}
+{% endfor %}
+"""
+trim = true
+
+[git]
+# Parse commits according to the conventional commits specification.
+# See https://www.conventionalcommits.org
+conventional_commits = true
+
+# Don't filter commits that don't follow conventional commits —
+# we still want them in the changelog if meaningful.
+filter_unconventional = false
+filter_commits = false
+
+# Split commits on newlines, treating each line as an individual commit.
+split_commits = false
+
+# Prevent commits that are breaking from being excluded by commit parsers.
+protect_breaking_commits = false
+
+# An array of regex based preprocessors to modify commit messages
+# prior to further processing.
+commit_preprocessors = [
+    # Strip multi-line commit bodies — use only the first line (subject).
+    { pattern = "(?s)^(.*?)\\n.*", replace = "${1}" },
+]
+
+# An array of regex based parsers for extracting data from the commit message.
+# Assigns commits to groups for the changelog sections.
+commit_parsers = [
+    { message = "^feat", group = "Added" },
+    # Skip CI infrastructure fixes — not user-facing
+    { message = "^fix[(]ci[)]", skip = true },
+    { message = "^fix", group = "Fixed" },
+    { message = "^doc", group = "Documentation" },
+    { message = "^perf", group = "Performance" },
+    { message = "^refactor", group = "Changed" },
+    { message = "^test", group = "Testing" },
+    # Skip version-bump commits (e.g. "v0.4.3", "Update to v0.4.2")
+    { message = "^v[0-9]", skip = true },
+    { message = "^Update to v[0-9]", skip = true },
+    # Skip CI and chore commits — not user-facing
+    { message = "^ci", skip = true },
+    { message = "^chore", skip = true },
+    # Catch-all for unconventional or unmatched commits
+    { message = ".*", group = "Other" },
+]
+
+# Order of commits in each group/release within the changelog.
+sort_commits = "oldest"

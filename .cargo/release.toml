@@ -2,12 +2,14 @@
 # We don't publish to crates.io — releases are GitHub-only from tags
 publish = false
 
-# Match existing tag convention: v0.4.0, v0.4.1, etc.
-tag-prefix = "v"
-
 # All workspace members share the same version via workspace.package
 shared-version = true
 
 sign-commit = false
 sign-tag = false
 push-remote = "origin"
+
+# Regenerate CHANGELOG.md from git history before each release commit.
+# NEW_VERSION is the bumped semver (e.g. 0.4.4), passed as --tag to
+# git-cliff so it uses the correct version for the unreleased commits.
+pre-release-hook = ["git-cliff", "-o", "CHANGELOG.md", "--tag", "v${NEW_VERSION}"]

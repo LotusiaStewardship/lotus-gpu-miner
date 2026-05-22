@@ -3,6 +3,9 @@ name = "lotus-miner-lib"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [features]
 gpu-tests = []

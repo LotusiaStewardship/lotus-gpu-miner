@@ -13,6 +13,15 @@ use opencl_backend::BackendMiner;
 
 use crate::Log;
 
+/// A share found by the GPU, ready for stratum submission.
+#[derive(Debug, Clone)]
+pub struct FoundShare {
+    pub job_id: String,
+    pub extranonce2: String,
+    pub ntime: String,
+    pub nonce_hex: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct MiningSettings {
     pub local_work_size: i32,
@@ -80,6 +89,45 @@ impl Miner {
 
     pub fn num_nonces_per_search(&self) -> u64 {
         self.settings.kernel_size as u64 * self.settings.inner_iter_size as u64
+    }
+
+    pub fn submit_work(
+        &mut self,
+        work: &Work,
+        job_id: &str,
+        extranonce2: &str,
+        ntime: &str,
+        on_complete: Box<dyn Fn() + Send + 'static>,
+    ) -> Result<()> {
+        self.backend
+            .submit_work(&self.settings, work, job_id, extranonce2, ntime, on_complete)
+            .map_err(|e| eyre::eyre!("{}", e))
+    }
+
+    /// Poll for completed GPU results. Returns the first valid share found,
+    /// or `None` if the GPU hasn't finished yet or no share met the target.
+    pub fn poll_results(&mut self, log: &Log) -> Result<Option<FoundShare>> {
+        self.backend
+            .poll_results(log)
+            .map_err(|e| eyre::eyre!("{}", e))
+    }
+
+    /// Whether a GPU dispatch is currently in flight.
+    pub fn is_busy(&self) -> bool {
+        self.backend.is_busy()
+    }
+
+    /// Set the active job_id. Subsequent `poll_results` calls will compare
+    /// in-flight results against this value and discard stale ones.
+    pub fn set_current_job_id(&mut self, job_id: &str) {
+        self.backend.set_current_job_id(job_id);
+    }
+
+    /// Block until the current in-flight dispatch completes.
+    /// Only used in tests.
+    #[cfg(test)]
+    pub fn wait_for_completion(&mut self) {
+        self.backend.wait_for_completion();
     }
 
     pub fn find_nonce(&mut self, work: &Work, log: &Log) -> Result<Option<u64>> {

@@ -3,10 +3,12 @@ mod miner;
 pub mod settings;
 mod sha256;
 
+pub use miner::{FoundShare, Miner, MiningSettings, Work};
+pub use settings::ConfigSettings;
+pub use sha256::lotus_hash;
+
 use colored::Colorize;
 use eyre::Result;
-pub use miner::Miner;
-pub use settings::ConfigSettings;
 
 use std::{
     collections::HashMap,
@@ -22,7 +24,6 @@ use std::{
 use bitcoinsuite_bitcoind_stratum::{build_stratum_header, difficulty_to_target};
 use bitcoinsuite_core::LotusAddress;
 use block::{create_block, Block, GetRawUnsolvedBlockResponse};
-use miner::{MiningSettings, Work};
 use rand::{Rng, SeedableRng};
 use reqwest::{RequestBuilder, StatusCode};
 use serde::Deserialize;
@@ -483,6 +484,14 @@ async fn run_stratum_session(server: ServerRef, stratum_url: &str) -> Result<()>
     let mut extranonce_sub_sent = false;
     let mut authorize_sent = false;
     let mut last_outbound = std::time::Instant::now();
+
+    // Event-driven GPU completion: the Metal callback fires this Notify
+    // when a GPU dispatch finishes, waking the select loop.
+    let gpu_waker = Arc::new(tokio::sync::Notify::new());
+    // Tracks whether the initial GPU dispatch has been submitted.
+    // After the first dispatch, the Notify drives all subsequent ones.
+    let mut first_work_submitted = false;
+
     loop {
         line.clear();
         tokio::select! {
@@ -508,10 +517,29 @@ async fn run_stratum_session(server: ServerRef, stratum_url: &str) -> Result<()>
                     &worker_name,
                 )
                 .await?;
+
+                // When mining.notify updates the stratum job, sync the active
+                // job_id into the miner so stale in-flight dispatches are discarded.
+                if handshake.authorized {
+                    if let Some(job) = server.block_state.lock().await.stratum_job.clone() {
+                        server.miner().set_current_job_id(&job.job_id);
+                    }
+
+                    // Keep trying to submit the first GPU dispatch until it succeeds.
+                    // stratum_submit_gpu_work returns Ok(false) when no stratum job
+                    // is available yet (notify hasn't arrived). Only mark first_work_submitted
+                    // after a dispatch is actually enqueued.
+                    if !first_work_submitted {
+                        let waker = gpu_waker.clone();
+                        let submitted = stratum_submit_gpu_work(&server, waker).await?;
+                        if submitted {
+                            server.log().info("GPU mining started");
+                            first_work_submitted = true;
+                        }
+                    }
+                }
+
                 if handshake.subscribed && !extranonce_sub_sent {
-                    // Signal Stratum V1 extranonce-change interest per protocol standard.
-                    // The server acknowledges this but never sends updates (extranonce1 is
-                    // per-session and doesn't change at runtime).
                     let extranonce_sub = serde_json::json!({
                         "id": req_id,
                         "method": "mining.extranonce.subscribe",
@@ -542,51 +570,71 @@ async fn run_stratum_session(server: ServerRef, stratum_url: &str) -> Result<()>
                     server.log().debug("Sent mining.authorize");
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(5)) => {
-                if handshake.authorized {
-                    if let Some((job_id, extranonce2, ntime, nonce_hex)) = mine_some_nonces_stratum(Arc::clone(&server)).await? {
-                        let submit_id = req_id;
-                        req_id += 1;
-                        let submit = serde_json::json!({
-                            "id": submit_id,
-                            "method": "mining.submit",
-                            "params": [
-                                server.stratum_worker_full_name().await?,
-                                job_id,
-                                extranonce2,
-                                ntime,
-                                nonce_hex,
-                            ]
-                        });
-                        writer_half
-                            .write_all(format!("{}\n", submit).as_bytes())
-                            .await?;
-                        pending.insert(submit_id, PendingRequestKind::Submit {
-                            job_id,
-                            extranonce2,
-                            ntime_hex_6b: ntime,
-                            nonce_hex_8b: nonce_hex,
-                        });
-                        share_timestamps.insert(submit_id, std::time::Instant::now());
-                        share_stats.total_submitted += 1;
-                        last_outbound = std::time::Instant::now();
-                    } else if last_outbound.elapsed() >= Duration::from_secs(30) {
-                        let ping_id = req_id;
-                        req_id += 1;
-                        let ping = serde_json::json!({
-                            "id": ping_id,
-                            "method": "mining.ping",
-                            "params": []
-                        });
-                        writer_half
-                            .write_all(format!("{}\n", ping).as_bytes())
-                            .await?;
-                        pending.insert(ping_id, PendingRequestKind::Ping);
-                        last_outbound = std::time::Instant::now();
-                        server.log().debug(format!("Sent mining.ping id={}", ping_id));
-                    }
+            _ = gpu_waker.notified() => {
+                if !handshake.authorized {
+                    continue;
                 }
+
+                let log = server.log();
+
+                // 1. Collect results from the completed GPU dispatch
+                let share = {
+                    let mut miner = server.miner.lock().unwrap();
+                    let result = miner.poll_results(log)?;
+                    drop(miner);
+                    result
+                };
+
+                // 2. Submit valid share to pool
+                if let Some(share) = share {
+                    let submit_id = req_id;
+                    req_id += 1;
+                    let submit = serde_json::json!({
+                        "id": submit_id,
+                        "method": "mining.submit",
+                        "params": [
+                            server.stratum_worker_full_name().await?,
+                            share.job_id,
+                            share.extranonce2,
+                            share.ntime,
+                            share.nonce_hex,
+                        ]
+                    });
+                    writer_half
+                        .write_all(format!("{}\n", submit).as_bytes())
+                        .await?;
+                    pending.insert(submit_id, PendingRequestKind::Submit {
+                        job_id: share.job_id,
+                        extranonce2: share.extranonce2,
+                        ntime_hex_6b: share.ntime,
+                        nonce_hex_8b: share.nonce_hex,
+                    });
+                    share_timestamps.insert(submit_id, std::time::Instant::now());
+                    share_stats.total_submitted += 1;
+                    last_outbound = std::time::Instant::now();
+                }
+
+                // 3. Submit next GPU work (non-blocking, always keeps GPU fed)
+                let waker = gpu_waker.clone();
+                stratum_submit_gpu_work(&server, waker).await?;
             }
+        }
+
+        // Ping keepalive: send if no outbound activity for 30s
+        if handshake.authorized && last_outbound.elapsed() >= Duration::from_secs(30) {
+            let ping_id = req_id;
+            req_id += 1;
+            let ping = serde_json::json!({
+                "id": ping_id,
+                "method": "mining.ping",
+                "params": []
+            });
+            writer_half
+                .write_all(format!("{}\n", ping).as_bytes())
+                .await?;
+            pending.insert(ping_id, PendingRequestKind::Ping);
+            last_outbound = std::time::Instant::now();
+            server.log().debug(format!("Sent mining.ping id={}", ping_id));
         }
     }
 }
@@ -879,25 +927,57 @@ async fn handle_stratum_line(
     Ok(())
 }
 
-async fn mine_some_nonces_stratum(
-    server: ServerRef,
-) -> Result<Option<(String, String, String, String)>> {
+// ── mine_some_nonces_stratum was removed ──
+// Its functionality was split into:
+//   1. stratum_submit_gpu_work() — prepares and dispatches GPU work
+//      (non-blocking, event-driven via add_completed_handler)
+//   2. run_stratum_session GPU branch — collects results and submits
+//      shares when the gpu_waker Notify fires
+//
+// The old function used spawn_blocking + wait_until_completed, which
+// blocked the select loop for 15-40ms per dispatch, causing 8-10%
+// stale shares. The new design eliminates blocking entirely.
+
+/// Prepare and submit GPU work for stratum mining.
+///
+/// Captures the current block state, rebuilds the stratum header if
+/// extranonce2 has advanced, generates a random big_nonce, and submits
+/// a non-blocking GPU dispatch. The `gpu_waker` is triggered on completion.
+///
+/// Returns `Ok(true)` if a GPU dispatch was submitted, `Ok(false)` if skipped
+/// (no stratum job available or GPU already busy).
+/// This replaces the blocking `mine_some_nonces_stratum` path. The GPU
+/// completion is handled event-driven in `run_stratum_session`.
+async fn stratum_submit_gpu_work(
+    server: &ServerRef,
+    gpu_waker: Arc<tokio::sync::Notify>,
+) -> Result<bool> {
     let log = server.log();
+
+    // Don't submit if the GPU is already processing a dispatch.
+    // Prevents double-submission when a TCP message arrives while GPU is busy.
+    {
+        let miner = server.miner.lock().unwrap();
+        if miner.is_busy() {
+            return Ok(false);
+        }
+    }
+
     let mut block_state = server.block_state.lock().await;
     let Some(mut job) = block_state.stratum_job.clone() else {
-        return Ok(None);
+        return Ok(false);
     };
 
-    // Use current extranonce2 counter (increment only after exhausting 2^32 nonces)
-    let extranonce2 = format_extranonce2(job.extranonce2_counter, job.extranonce2_size)?;
+    let extranonce2 =
+        format_extranonce2(job.extranonce2_counter, job.extranonce2_size)?;
     let settings = server.stratum_settings.lock().await;
     let extranonce1 = settings.stratum_extranonce1.clone();
     drop(settings);
 
-    // Rebuild header ONLY when extranonce2 has changed since last build
-    // This happens ~every 32 iterations (at kernel_size=2^23), not every iteration
-    let need_header_rebuild = job.extranonce2_counter != job.header_extranonce2_counter;
-    
+    // Rebuild header only when extranonce2 advances
+    let need_header_rebuild =
+        job.extranonce2_counter != job.header_extranonce2_counter;
+
     if need_header_rebuild {
         let header_vec = build_stratum_header(
             &job.notify.coinbase1,
@@ -919,66 +999,58 @@ async fn mine_some_nonces_stratum(
             .as_slice()
             .try_into()
             .map_err(|_| eyre::eyre!("invalid header length"))?;
-        block_state.current_work = Work::from_header(header_160, job.share_target_le);
-        job.header_extranonce2_counter = job.extranonce2_counter;  // Mark as synced
+        block_state.current_work =
+            Work::from_header(header_160, job.share_target_le);
+        job.header_extranonce2_counter = job.extranonce2_counter;
     }
 
     let mut work = block_state.current_work;
     let big_nonce = server.rng.lock().await.gen();
     work.set_big_nonce(big_nonce);
-    drop(block_state);
 
-    let (nonce, num_nonces_per_search) = tokio::task::spawn_blocking({
-        let server = Arc::clone(&server);
-        move || {
-            let mut miner = server.miner.lock().unwrap();
-            if !miner.has_nonces_left(&work) {
-                work.nonce_idx = 0;
-            }
-            miner
-                .find_nonce(&work, server.log())
-                .map(|nonce| (nonce, miner.num_nonces_per_search()))
-        }
-    })
-    .await
-    .unwrap()?;
+    let num_nonces = server.miner().num_nonces_per_search();
 
-    let mut block_state = server.block_state.lock().await;
-    
-    // Increment nonce_idx for next iteration
+    // Update nonce_idx and extranonce2 for next submission
     let next_nonce_idx = block_state.current_work.nonce_idx.wrapping_add(1);
-    
-    // Check if we've exhausted the full 2^32 nonce space for this extranonce2
-    let searched_after = (next_nonce_idx as u64).saturating_mul(num_nonces_per_search);
+    let searched_after =
+        (next_nonce_idx as u64).saturating_mul(num_nonces);
     let should_increment_extranonce2 = searched_after > u32::MAX as u64;
-    
+
     if should_increment_extranonce2 {
-        // Move to next extranonce2 range after exhausting 2^32 nonces
         job.extranonce2_counter = job.extranonce2_counter.wrapping_add(1);
         block_state.current_work.nonce_idx = 0;
     } else {
         block_state.current_work.nonce_idx = next_nonce_idx;
     }
-    
-    // Update job state (extranonce2_counter already updated if needed)
     block_state.stratum_job = Some(job.clone());
-    
-    server
-        .metrics_nonces
-        .fetch_add(num_nonces_per_search, Ordering::AcqRel);
-    update_hashrate(server.as_ref(), log).await;
 
-    if let Some(nonce) = nonce {
-        // Submit nonce as the exact 8 header bytes in little-endian order.
-        let nonce_hex = hex::encode(nonce.to_le_bytes());
-        log.debug(format!(
-            "Candidate share job_id={} extranonce2={} nonce_le={}",
-            job.job_id, extranonce2, nonce_hex
-        ));
-        return Ok(Some((job.job_id, extranonce2, job.ntime_hex_6b, nonce_hex)));
+    drop(block_state);
+
+    // Submit non-blocking GPU dispatch
+    let waker = gpu_waker.clone();
+    let on_complete: Box<dyn Fn() + Send + 'static> = Box::new(move || {
+        waker.notify_one();
+    });
+
+    {
+        let mut miner = server.miner.lock().unwrap();
+        miner.set_current_job_id(&job.job_id);
+        miner.submit_work(
+            &work,
+            &job.job_id,
+            &extranonce2,
+            &job.ntime_hex_6b,
+            on_complete,
+        )?;
     }
 
-    Ok(None)
+    // Track hashrate metrics
+    server
+        .metrics_nonces
+        .fetch_add(num_nonces, Ordering::AcqRel);
+    update_hashrate(server.as_ref(), log).await;
+
+    Ok(true)
 }
 
 async fn update_hashrate(server: &Server, log: &Log) {
@@ -1073,6 +1145,10 @@ async fn update_next_block(server: &Server) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
+/// SOLO MINING PATH (not stratum): Uses the original blocking `find_nonce`
+/// because there is no pool to reject stale shares. The simpler synchronous
+/// pattern is fine here. If solo mining also needs event-driven dispatch,
+/// switch to `submit_work` + `poll_results`.
 async fn mine_some_nonces(server: ServerRef) -> Result<()> {
     let log = server.log();
     let mut block_state = server.block_state.lock().await;

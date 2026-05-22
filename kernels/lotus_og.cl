@@ -1,5 +1,8 @@
 typedef uint num_t;
 
+// Required for atomic_add on global memory
+#pragma OPENCL EXTENSION cl_khr_global_int32_base_atomics : enable
+
 __constant uint H[8] = { 
 	0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
 };
@@ -173,7 +176,11 @@ __kernel void search(
         sha256_chain_layer(chain_layer, hash);
         
         if (hash_meets_target(hash, target)) {
-            output[FOUND] = 1;
+            // Thread-safe output writes: use atomics to avoid races on the
+            // found flag. Multiple threads may find valid nonces concurrently.
+            // The nonce slot per index uses a relaxed store — collisions on
+            // the same slot at most lose one candidate nonce.
+            atomic_add((volatile __global int *)&output[FOUND], 1);
             output[NFLAG & nonce] = nonce;
         }
     }

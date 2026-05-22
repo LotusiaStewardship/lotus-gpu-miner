@@ -3,10 +3,15 @@
 //! Uses Metal compute shaders instead of OpenCL (deprecated on macOS)
 
 use metal::*;
+use block::ConcreteBlock;
+use metal::CommandBufferRef;
+use std::convert::TryInto;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
-use crate::miner::{MiningSettings, Work};
+use crate::miner::{FoundShare, MiningSettings, Work};
 use crate::Log;
 
 #[derive(Debug, thiserror::Error)]
@@ -19,6 +24,19 @@ pub enum MinerError {
 const FOUND: usize = 0x80;
 const NFLAG: usize = 0x7F;
 
+/// Tracks an in-flight GPU dispatch.
+struct InFlight {
+    /// Set to `true` by the Metal completion handler when the GPU finishes.
+    completed: Arc<AtomicBool>,
+    job_id: String,
+    extranonce2: String,
+    ntime: String,
+    /// Snapshot of the work header at submit time (needed for CPU verification).
+    header: [u8; 160],
+    /// Target hash threshold (little-endian).
+    target: [u8; 32],
+}
+
 pub struct BackendMiner {
     command_queue: CommandQueue,
     pipeline_state: ComputePipelineState,
@@ -26,6 +44,10 @@ pub struct BackendMiner {
     output_buffer: Buffer,
     offset_buffer: Buffer,
     target_buffer: Buffer,
+    in_flight: Option<InFlight>,
+    /// The job_id that the stratum loop considers active.
+    /// Compared against in_flight.job_id at poll time to detect stale dispatches.
+    current_job_id: String,
 }
 
 impl BackendMiner {
@@ -47,9 +69,24 @@ impl BackendMiner {
         let command_queue = device.new_command_queue();
 
         // Load and compile Metal shader
-        let shader_path = Path::new("kernels/lotus_macos.metal");
-        let shader_source = fs::read_to_string(shader_path)
-            .map_err(|e| MinerError::Other(format!("Failed to read Metal shader: {}", e)))?;
+        // Try CWD-relative path first (for binary execution from workspace root),
+        // then fall back to CARGO_MANIFEST_DIR-relative path (for tests).
+        let shader_source = fs::read_to_string("kernels/lotus_macos.metal").or_else(|_| {
+            let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let fallback = crate_dir
+                .parent()
+                .unwrap_or(crate_dir)
+                .join("kernels")
+                .join("lotus_macos.metal");
+            fs::read_to_string(&fallback)
+                .map_err(|e| {
+                    MinerError::Other(format!(
+                        "Failed to read Metal shader (tried CWD and {}): {}",
+                        fallback.display(),
+                        e
+                    ))
+                })
+        })?;
 
         let library = device
             .new_library_with_source(&shader_source, &CompileOptions::new())
@@ -84,6 +121,8 @@ impl BackendMiner {
             output_buffer,
             offset_buffer,
             target_buffer,
+            in_flight: None,
+            current_job_id: String::new(),
         })
     }
 
@@ -204,6 +243,196 @@ impl BackendMiner {
         }
 
         Ok(None)
+    }
+
+    /// Submit work to the GPU for processing. Non-blocking — returns immediately
+    /// after encoding and committing the command buffer.
+    ///
+    /// `on_complete` is called (from a Metal thread) when the GPU finishes.
+    pub fn submit_work(
+        &mut self,
+        settings: &MiningSettings,
+        work: &Work,
+        job_id: &str,
+        extranonce2: &str,
+        ntime: &str,
+        on_complete: Box<dyn Fn() + Send + 'static>,
+    ) -> Result<(), MinerError> {
+        use sha2::Digest;
+
+        let base_u64 =
+            (work.nonce_idx as u64).saturating_mul(Self::num_nonces_per_search_static(settings));
+        if base_u64 > u32::MAX as u64 {
+            return Err(MinerError::Other(
+                "Nonce base overflow".to_string(),
+            ));
+        }
+        let base = base_u64 as u32;
+
+        // Build partial header (same computation as find_nonce)
+        let mut partial_header = [0u8; 84];
+        partial_header[..52].copy_from_slice(&work.header[..52]);
+        partial_header[52..]
+            .copy_from_slice(&sha2::Sha256::digest(&work.header[52..]));
+        let mut partial_header_ints = [0u32; 21];
+        for (chunk, int) in partial_header.chunks(4).zip(partial_header_ints.iter_mut()) {
+            *int = u32::from_be_bytes(chunk.try_into().unwrap());
+        }
+
+        // Write buffers
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                partial_header_ints.as_ptr() as *const _,
+                self.header_buffer.contents() as *mut _,
+                84,
+            );
+            std::ptr::write(self.offset_buffer.contents() as *mut u32, base);
+            std::ptr::copy_nonoverlapping(
+                work.target.as_ptr() as *const _,
+                self.target_buffer.contents() as *mut _,
+                32,
+            );
+            std::ptr::write_bytes(self.output_buffer.contents() as *mut u8, 0, 1024);
+        }
+
+        // Encode dispatch
+        let command_buffer = self.command_queue.new_command_buffer();
+        let encoder = command_buffer.new_compute_command_encoder();
+        encoder.set_compute_pipeline_state(&self.pipeline_state);
+        encoder.set_buffer(0, Some(&self.offset_buffer), 0);
+        encoder.set_buffer(1, Some(&self.header_buffer), 0);
+        encoder.set_buffer(2, Some(&self.output_buffer), 0);
+        encoder.set_buffer(3, Some(&self.target_buffer), 0);
+
+        let kernel_size = settings.kernel_size as u64;
+        let threads_per_grid = MTLSize::new(kernel_size, 1, 1);
+        let threads_per_threadgroup = MTLSize::new(256, 1, 1);
+        encoder.dispatch_threads(threads_per_grid, threads_per_threadgroup);
+        encoder.end_encoding();
+
+        // Register completion handler (Metal retains the command buffer
+        // internally after commit, so dropping the Rust reference is safe).
+        let completed = Arc::new(AtomicBool::new(false));
+        let completed_for_handler = completed.clone();
+        let handler = ConcreteBlock::new(move |_cmd_buf: &CommandBufferRef| {
+            completed_for_handler.store(true, Ordering::Release);
+            on_complete();
+        });
+        let heap_block = handler.copy();
+        command_buffer.add_completed_handler(&heap_block);
+        command_buffer.commit();
+
+        self.in_flight = Some(InFlight {
+            completed,
+            job_id: job_id.to_string(),
+            extranonce2: extranonce2.to_string(),
+            ntime: ntime.to_string(),
+            header: work.header,
+            target: work.target,
+        });
+
+        Ok(())
+    }
+
+    /// Poll for completed GPU results. Returns `Ok(None)` if the GPU is still
+    /// running or no share met the target.
+    pub fn poll_results(&mut self, _log: &Log) -> Result<Option<FoundShare>, MinerError> {
+        let in_flight = match self.in_flight.take() {
+            Some(ef) => ef,
+            None => return Ok(None),
+        };
+
+        // Non-blocking check — if GPU hasn't finished, put it back
+        if !in_flight.completed.load(Ordering::Acquire) {
+            self.in_flight = Some(in_flight);
+            return Ok(None);
+        }
+
+        // Stale job check: if the job changed between submit and poll,
+        // discard the in-flight results without reading the output buffer.
+        // Only enforce when current_job_id has been explicitly set (non-empty).
+        if !self.current_job_id.is_empty()
+            && in_flight.job_id != self.current_job_id
+        {
+            // Output buffer still has old data — clear it for next use
+            unsafe {
+                std::ptr::write_bytes(self.output_buffer.contents() as *mut u8, 0, 1024);
+            }
+            return Ok(None);
+        }
+
+        // Read output buffer
+        let output_ptr = self.output_buffer.contents() as *const u32;
+        let output_slice = unsafe { std::slice::from_raw_parts(output_ptr, 256) };
+
+        if output_slice[FOUND] == 0 {
+            return Ok(None);
+        }
+
+        for &nonce_val in &output_slice[..NFLAG + 1] {
+            let nonce = nonce_val.swap_bytes();
+            if nonce == 0 {
+                continue;
+            }
+
+            // Reconstruct the full header with this nonce
+            let mut header = in_flight.header;
+            header[44..48].copy_from_slice(&nonce.to_le_bytes());
+
+            // CPU-side verification
+            let hash = crate::sha256::lotus_hash(&header);
+            let mut below_or_equal_target = true;
+            for (&h, &t) in hash.iter().zip(in_flight.target.iter()).rev() {
+                if h > t {
+                    below_or_equal_target = false;
+                    break;
+                }
+                if h < t {
+                    break;
+                }
+            }
+
+            if below_or_equal_target {
+                let result_nonce =
+                    u64::from_le_bytes(header[44..52].try_into().unwrap());
+                let nonce_hex = hex::encode(result_nonce.to_le_bytes());
+                return Ok(Some(FoundShare {
+                    job_id: in_flight.job_id,
+                    extranonce2: in_flight.extranonce2,
+                    ntime: in_flight.ntime,
+                    nonce_hex,
+                }));
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Whether a GPU dispatch is currently in flight.
+    pub fn is_busy(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
+    /// Set the active job_id. Subsequent `poll_results` calls will compare
+    /// in-flight results against this value and discard stale ones.
+    pub fn set_current_job_id(&mut self, job_id: &str) {
+        self.current_job_id = job_id.to_string();
+    }
+
+    /// Block until the current in-flight dispatch completes.
+    /// Spins on the completion flag (only used in tests).
+    #[cfg(test)]
+    pub fn wait_for_completion(&mut self) {
+        while let Some(ref ef) = self.in_flight {
+            if ef.completed.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    fn num_nonces_per_search_static(settings: &MiningSettings) -> u64 {
+        settings.kernel_size as u64 * settings.inner_iter_size as u64
     }
 
     pub fn list_device_names() -> Vec<String> {

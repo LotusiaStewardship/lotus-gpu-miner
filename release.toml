@@ -16,4 +16,6 @@ push-remote = "origin"
 # Regenerate CHANGELOG.md from git history before each release commit.
 # NEW_VERSION is the bumped semver (e.g. 0.4.4), passed as --tag to
 # git-cliff so it uses the correct version for the unreleased commits.
-pre-release-hook = ["git-cliff", "-o", "CHANGELOG.md", "--tag", "v${NEW_VERSION}"]
+# We stage the file explicitly because cargo-release only commits
+# files it modified itself, not files changed by the hook.
+pre-release-hook = ["bash", "-c", "git-cliff -o CHANGELOG.md --tag v${NEW_VERSION} && git add CHANGELOG.md"]

@@ -123,8 +123,12 @@ struct StratumJob {
     extranonce2_counter: u64,
     extranonce2_size: usize,
     /// Tracks which extranonce2 the current header was built with.
-    /// Header rebuild is needed when extranonce2_counter != header_extranonce2_counter.
+    /// Header rebuild is needed when extranonce2_counter != header_extranonce2_counter
+    /// or extranonce1 has changed.
     header_extranonce2_counter: u64,
+    /// Tracks which extranonce1 the current header was built with.
+    /// Header rebuild is needed when this differs from the pool's current extranonce1.
+    header_extranonce1: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -441,6 +445,10 @@ async fn run_stratum(server: ServerRef) -> Result<(), Box<dyn std::error::Error>
             }
         }
 
+        // Clear stale GPU in-flight state from the previous session so
+        // `is_busy()` doesn't block new work after reconnection.
+        server.miner().reset();
+
         server
             .log()
             .status(format!("Reconnecting in {}s", backoff_secs));
@@ -614,6 +622,14 @@ async fn run_stratum_session(server: ServerRef, stratum_url: &str) -> Result<()>
                     last_outbound = std::time::Instant::now();
                 }
 
+                // Prune stale pending entries after each share submission
+                prune_pending(
+                    &mut pending,
+                    &mut share_timestamps,
+                    std::time::Instant::now()
+                        - std::time::Duration::from_secs(300),
+                );
+
                 // 3. Submit next GPU work (non-blocking, always keeps GPU fed)
                 let waker = gpu_waker.clone();
                 stratum_submit_gpu_work(&server, waker).await?;
@@ -648,6 +664,15 @@ async fn handle_stratum_line(
     share_timestamps: &mut HashMap<u64, std::time::Instant>,
     worker_name: &str,
 ) -> Result<()> {
+    // Periodically prune stale pending entries to prevent unbounded
+    // memory growth when share/ping responses are occasionally lost.
+    prune_pending(
+        pending,
+        share_timestamps,
+        std::time::Instant::now()
+            - std::time::Duration::from_secs(300),
+    );
+
     let v: Value = serde_json::from_str(line)?;
 
     if let Some(method) = v.get("method").and_then(|m| m.as_str()) {
@@ -748,6 +773,7 @@ async fn handle_stratum_line(
                     extranonce2_counter: 0,
                     extranonce2_size,
                     header_extranonce2_counter: 0,
+                    header_extranonce1: String::new(),
                 });
                 drop(block_state);
                 let clean_str = if parsed_clean_jobs { "yes" } else { "no" };
@@ -938,6 +964,70 @@ async fn handle_stratum_line(
 // blocked the select loop for 15-40ms per dispatch, causing 8-10%
 // stale shares. The new design eliminates blocking entirely.
 
+/// Remove stale entries from the pending/response tracking maps.
+///
+/// Stratum responses can occasionally be lost (pool drops a TCP segment,
+/// connection reset, etc.). Over a long-running session the `pending`
+/// request map and `share_timestamps` can accumulate unbounded entries.
+/// This function prunes entries whose submission timestamp is older than
+/// `deadline`.
+///
+/// Entries in `pending` without a corresponding `share_timestamps` entry
+/// (e.g. subscribe, authorize, ping) are left alone since they are few and
+/// their responses are nearly always received.
+fn prune_pending(
+    pending: &mut HashMap<u64, PendingRequestKind>,
+    share_timestamps: &mut HashMap<u64, std::time::Instant>,
+    deadline: std::time::Instant,
+) {
+    let stale: Vec<u64> = share_timestamps
+        .iter()
+        .filter(|(_, ts)| **ts < deadline)
+        .map(|(id, _)| *id)
+        .collect();
+    for id in stale {
+        pending.remove(&id);
+        share_timestamps.remove(&id);
+    }
+}
+
+/// Determine whether the stratum header needs to be rebuilt before the
+/// next GPU dispatch.
+///
+/// Rebuild is required when either:
+/// - `extranonce2_counter` has advanced since the last build (covers new nonces)
+/// - The pool's current `extranonce1` differs from the one the header was
+///   built with (e.g., after a `mining.set_extranonce` mid-session)
+fn needs_header_rebuild(
+    extranonce2_counter: u64,
+    header_extranonce2_counter: u64,
+    extranonce1: &str,
+    header_extranonce1: &str,
+) -> bool {
+    extranonce2_counter != header_extranonce2_counter
+        || extranonce1 != header_extranonce1
+}
+
+/// Determine whether the `extranonce2` counter should be incremented after
+/// the current GPU dispatch.
+///
+/// Increment is needed when the nonce range for this dispatch would cross the
+/// 32-bit boundary (meaning the next dispatch would overlap previously searched
+/// space without a fresh extranonce2).
+///
+/// The old code used `next_nonce_idx.wrapping_add(1) * num_nonces`, which
+/// fails when `nonce_idx` wraps around — producing `searched_after = 0` and
+/// never triggering the increment. This version uses `saturating_add` on the
+/// actual searched range before and after this dispatch.
+fn should_increment_extranonce2(
+    nonce_idx: u32,
+    num_nonces: u64,
+) -> bool {
+    let searched_before = (nonce_idx as u64).saturating_mul(num_nonces);
+    let searched_after = searched_before.saturating_add(num_nonces);
+    searched_before <= u32::MAX as u64 && searched_after > u32::MAX as u64
+}
+
 /// Prepare and submit GPU work for stratum mining.
 ///
 /// Captures the current block state, rebuilds the stratum header if
@@ -975,8 +1065,14 @@ async fn stratum_submit_gpu_work(
     drop(settings);
 
     // Rebuild header only when extranonce2 advances
-    let need_header_rebuild =
-        job.extranonce2_counter != job.header_extranonce2_counter;
+    // Rebuild header when extranonce2 advances or extranonce1 changes.
+    // The latter happens when the pool sends mining.set_extranonce mid-session.
+    let need_header_rebuild = needs_header_rebuild(
+        job.extranonce2_counter,
+        job.header_extranonce2_counter,
+        &extranonce1,
+        &job.header_extranonce1,
+    );
 
     if need_header_rebuild {
         let header_vec = build_stratum_header(
@@ -1002,6 +1098,7 @@ async fn stratum_submit_gpu_work(
         block_state.current_work =
             Work::from_header(header_160, job.share_target_le);
         job.header_extranonce2_counter = job.extranonce2_counter;
+        job.header_extranonce1 = extranonce1.clone();
     }
 
     let mut work = block_state.current_work;
@@ -1011,16 +1108,17 @@ async fn stratum_submit_gpu_work(
     let num_nonces = server.miner().num_nonces_per_search();
 
     // Update nonce_idx and extranonce2 for next submission
-    let next_nonce_idx = block_state.current_work.nonce_idx.wrapping_add(1);
-    let searched_after =
-        (next_nonce_idx as u64).saturating_mul(num_nonces);
-    let should_increment_extranonce2 = searched_after > u32::MAX as u64;
+    let should_increment_extranonce2 = should_increment_extranonce2(
+        block_state.current_work.nonce_idx,
+        num_nonces,
+    );
 
     if should_increment_extranonce2 {
         job.extranonce2_counter = job.extranonce2_counter.wrapping_add(1);
         block_state.current_work.nonce_idx = 0;
     } else {
-        block_state.current_work.nonce_idx = next_nonce_idx;
+        block_state.current_work.nonce_idx =
+            block_state.current_work.nonce_idx.wrapping_add(1);
     }
     block_state.stratum_job = Some(job.clone());
 
@@ -1442,5 +1540,89 @@ mod tests {
             Value::String("00".repeat(32)),
         ];
         assert!(parse_notify_params(&params).is_err());
+    }
+
+    #[test]
+    fn needs_header_rebuild_detects_extranonce1_changes() {
+        // Same extranonce2, same extranonce1 → no rebuild needed
+        assert!(!needs_header_rebuild(1, 1, "abc", "abc"));
+
+        // Different extranonce2, same extranonce1 → rebuild needed
+        assert!(needs_header_rebuild(2, 1, "abc", "abc"));
+
+        // Same extranonce2, different extranonce1 → rebuild needed (bug fix)
+        assert!(needs_header_rebuild(1, 1, "abc", "xyz"));
+
+        // Both different → rebuild needed
+        assert!(needs_header_rebuild(2, 1, "abc", "xyz"));
+    }
+
+    #[test]
+    fn prune_pending_removes_stale_entries() {
+        let mut pending: HashMap<u64, PendingRequestKind> = HashMap::new();
+        let mut share_timestamps: HashMap<u64, std::time::Instant> = HashMap::new();
+        let now = std::time::Instant::now();
+
+        // Fresh entry (0s old) — should survive
+        pending.insert(1, PendingRequestKind::Ping);
+        share_timestamps.insert(1, now);
+
+        // Old entry (10 minutes old) — should be pruned
+        let old = now - std::time::Duration::from_secs(600);
+        pending.insert(2, PendingRequestKind::Ping);
+        share_timestamps.insert(2, old);
+
+        // Entry in pending but missing from share_timestamps — should survive
+        pending.insert(3, PendingRequestKind::Ping);
+
+        // Prune entries older than 300s
+        let deadline = now - std::time::Duration::from_secs(300);
+        prune_pending(&mut pending, &mut share_timestamps, deadline);
+
+        assert!(pending.contains_key(&1), "Fresh entry should survive");
+        assert!(
+            !pending.contains_key(&2),
+            "Stale entry should be removed"
+        );
+        assert!(
+            pending.contains_key(&3),
+            "Entry without timestamp should survive"
+        );
+        assert!(
+            !share_timestamps.contains_key(&2),
+            "Stale timestamp should be removed"
+        );
+
+        // Verify fresh timestamp is preserved
+        assert!(share_timestamps.contains_key(&1));
+    }
+
+    #[test]
+    fn should_increment_extranonce2_at_wrap_boundary() {
+        // Normal case: kernel_size=256, inner_iter_size=16 → N=4096
+        // nonce_idx=0 → searched_before=0, never overflows
+        assert!(!should_increment_extranonce2(0, 4096));
+
+        // nonce_idx at boundary: 2^32 / 4096 = 1,048,576
+        // At nonce_idx=1,048,575 → searched_before=1,048,575*4096=4,294,963,200
+        //   searched_after=4,294,967,296 > 2^32-1 → increment
+        assert!(should_increment_extranonce2(1_048_575, 4096));
+
+        // nonce_idx=1,048,574 → searched_before=1,048,574*4096=4,294,959,104
+        //   searched_after=4,294,963,200 still ≤ 2^32-1 → no increment
+        // (Boundary is at 1,048,575 for N=4096)
+        assert!(!should_increment_extranonce2(1_048_574, 4096));
+
+        // Worst-case wrap: N=1, nonce_idx=u32::MAX
+        // searched_before=4,294,967,295, searched_after=4,294,967,296
+        // This would wrap in the old code (next=0, searched_after=0, no increment)
+        // Fixed: detects the boundary crossing
+        assert!(
+            should_increment_extranonce2(u32::MAX, 1),
+            "Must increment at nonce_idx=u32::MAX, N=1 "
+        );
+
+        // N=1, nonce_idx=u32::MAX-1 → before the boundary
+        assert!(!should_increment_extranonce2(u32::MAX - 1, 1));
     }
 }

@@ -258,6 +258,13 @@ impl BackendMiner {
         ntime: &str,
         on_complete: Box<dyn Fn() + Send + 'static>,
     ) -> Result<(), MinerError> {
+        // Reject double-submission to match OpenCL backend behaviour
+        if self.in_flight.is_some() {
+            return Err(MinerError::Other(
+                "GPU is busy, cannot submit work".to_string(),
+            ));
+        }
+
         use sha2::Digest;
 
         let base_u64 =
@@ -411,6 +418,19 @@ impl BackendMiner {
     /// Whether a GPU dispatch is currently in flight.
     pub fn is_busy(&self) -> bool {
         self.in_flight.is_some()
+    }
+
+    /// Reset GPU state between stratum sessions.
+    ///
+    /// Clears any stale in-flight dispatch and job tracking so the miner
+    /// can accept new work after a reconnection.
+    pub fn reset(&mut self) {
+        self.in_flight = None;
+        self.current_job_id.clear();
+        // Zero the output buffer to prevent stale reads
+        unsafe {
+            std::ptr::write_bytes(self.output_buffer.contents() as *mut u8, 0, 1024);
+        }
     }
 
     /// Set the active job_id. Subsequent `poll_results` calls will compare

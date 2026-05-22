@@ -67,6 +67,9 @@ pub struct BackendMiner {
     /// The job_id that the stratum loop considers active.
     /// Compared against in_flight.job_id at poll time to detect stale dispatches.
     current_job_id: String,
+    /// Signalled on reset() to tell the waiter thread from a prior session
+    /// to discard its results instead of firing on_complete.
+    waiter_abort: Option<Arc<AtomicBool>>,
 }
 
 impl BackendMiner {
@@ -169,6 +172,7 @@ impl BackendMiner {
             queue,
             in_flight: None,
             current_job_id: String::new(),
+            waiter_abort: None,
         })
     }
 
@@ -393,6 +397,8 @@ impl BackendMiner {
             Arc::new(Mutex::new(None));
         let completed_for_thread = completed.clone();
         let output_data_for_thread = output_data.clone();
+        let abort_flag = Arc::new(AtomicBool::new(false));
+        let abort_for_thread = abort_flag.clone();
 
         std::thread::Builder::new()
             .name("ocl-gpu-waiter".into())
@@ -402,10 +408,22 @@ impl BackendMiner {
                 // add_completed_handler callback.
                 let _ = queue.finish();
 
+                // If this dispatch was aborted by a reset(), discard
+                // results without calling on_complete.
+                if abort_for_thread.load(Ordering::Acquire) {
+                    return;
+                }
+
                 // Read output buffer back into host memory.
                 let mut vec = vec![0u32; output_buffer.len()];
                 let _ = output_buffer.read(&mut vec).enq();
                 let _ = queue.finish(); // Ensure read completes
+
+                // Double-check abort flag after reading (race: reset
+                // could have happened during the read)
+                if abort_for_thread.load(Ordering::Acquire) {
+                    return;
+                }
 
                 *output_data_for_thread.lock().unwrap() = Some(vec);
                 completed_for_thread.store(true, Ordering::Release);
@@ -418,6 +436,7 @@ impl BackendMiner {
                 ))
             })?;
 
+        self.waiter_abort = Some(abort_flag);
         self.in_flight = Some(InFlight {
             completed,
             output_data,
@@ -510,6 +529,21 @@ impl BackendMiner {
     /// Whether a GPU dispatch is currently in flight.
     pub fn is_busy(&self) -> bool {
         self.in_flight.is_some()
+    }
+
+    /// Reset GPU state between stratum sessions.
+    ///
+    /// Clears any stale in-flight dispatch and job tracking so the miner
+    /// can accept new work after a reconnection. Signals any prior waiter
+    /// thread to abort so it doesn't fire a stale on_complete.
+    pub fn reset(&mut self) {
+        self.in_flight = None;
+        self.current_job_id.clear();
+        // Signal stale waiter thread to discard results
+        if let Some(ref abort) = self.waiter_abort {
+            abort.store(true, Ordering::Release);
+        }
+        self.waiter_abort = None;
     }
 
     /// Set the active job_id. Subsequent `poll_results` calls will compare

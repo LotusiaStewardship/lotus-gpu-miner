@@ -209,6 +209,63 @@ mod metal_tests {
 
         Ok(())
     }
+
+    /// Reset the miner mid-flight (simulating a stratum reconnect) and verify
+    /// the GPU pipeline recovers: new work can be submitted and completed
+    /// normally.
+    ///
+    /// This validates the critical reconnect-bug fix: without a `reset()`
+    /// call, the stale in-flight dispatch from the old session blocks all
+    /// future GPU work because `is_busy()` returns true.
+    #[test]
+    fn gpu_reset_clears_in_flight_state() -> eyre::Result<()> {
+        let settings = MiningSettings {
+            local_work_size: 256,
+            inner_iter_size: 16,
+            kernel_size: 256,
+            kernel_name: "lotus_macos".to_string(),
+            sleep: 0,
+            gpu_indices: vec![0],
+        };
+        let mut miner = Miner::setup(settings)?;
+
+        let header = [0u8; 160];
+        let target = [0xFFu8; 32];
+        let work = Work::from_header(header, target);
+
+        // 1. Submit work with "old-job" — simulating an in-flight dispatch
+        //    when the stratum connection drops.
+        let (tx_old, _rx_old) = std::sync::mpsc::channel::<()>();
+        let on_complete: Box<dyn Fn() + Send + 'static> = Box::new(move || {
+            let _ = tx_old.send(());
+        });
+        miner.submit_work(&work, "old-job", "00000001", "53df0e6a0000", on_complete)?;
+        assert!(miner.is_busy(), "GPU should be busy after submit");
+
+        // 2. Reset — simulating run_stratum() clearing state between sessions
+        miner.reset();
+        assert!(!miner.is_busy(), "GPU should not be busy after reset");
+
+        // 3. Submit new work with "new-job" — simulating work after reconnect
+        let (tx_new, rx_new) = std::sync::mpsc::channel::<()>();
+        let on_complete2: Box<dyn Fn() + Send + 'static> = Box::new(move || {
+            let _ = tx_new.send(());
+        });
+        miner.submit_work(&work, "new-job", "00000002", "53df0e6a0000", on_complete2)?;
+
+        // 4. Wait for GPU completion
+        rx_new.recv_timeout(Duration::from_secs(10))?;
+
+        // 5. Poll results — should be from new-job, proving the reset didn't
+        //    corrupt the pipeline
+        let log = Log::new(false);
+        let result = miner.poll_results(&log)?;
+        assert!(result.is_some(), "Expected share from new job after reset");
+        let share = result.unwrap();
+        assert_eq!(share.job_id, "new-job", "Share must be from new job");
+
+        Ok(())
+    }
 }
 
 // ── OpenCL Backend Tests (non-macOS) ─────────────────────────────────────────

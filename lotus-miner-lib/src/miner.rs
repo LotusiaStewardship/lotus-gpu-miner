@@ -117,6 +117,15 @@ impl Miner {
         self.backend.is_busy()
     }
 
+    /// Reset GPU state between stratum sessions.
+    ///
+    /// Clears any stale in-flight dispatch and job tracking so the miner
+    /// can accept new work after a reconnection. Called by `run_stratum()`
+    /// before establishing a new session.
+    pub fn reset(&mut self) {
+        self.backend.reset();
+    }
+
     /// Set the active job_id. Subsequent `poll_results` calls will compare
     /// in-flight results against this value and discard stale ones.
     pub fn set_current_job_id(&mut self, job_id: &str) {

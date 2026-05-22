@@ -8,6 +8,6 @@ members = [
 default-members = ["lotus-miner-cli"]
 
 [workspace.package]
-version = "0.4.3"
+version = "0.4.4"
 edition = "2018"
 authors = ["Tobias Ruck <ruck.tobias@gmail.com>", "The Lotusia Stewardship <stewardship@lotusia.org>"]

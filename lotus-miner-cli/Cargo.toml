@@ -1,8 +1,8 @@
 [package]
 name = "lotus-miner-cli"
-version = "0.4.3"
-authors = ["Tobias Ruck <ruck.tobias@gmail.com>", "The Lotusia Stewardship <stewardship@lotusia.org>"]
-edition = "2018"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 

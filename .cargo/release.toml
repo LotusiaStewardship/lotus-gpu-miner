@@ -1,0 +1,13 @@
+[workspace]
+# We don't publish to crates.io — releases are GitHub-only from tags
+publish = false
+
+# Match existing tag convention: v0.4.0, v0.4.1, etc.
+tag-prefix = "v"
+
+# All workspace members share the same version via workspace.package
+shared-version = true
+
+sign-commit = false
+sign-tag = false
+push-remote = "origin"

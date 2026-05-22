@@ -240,11 +240,11 @@ jobs:
           if-no-files-found: error
 
   # -----------------------------------------------------------------------
-  # macOS (x86_64) — macos-13, OpenCL / Metal provided by the system framework.
+  # macOS (x86_64) — macos-15-intel, OpenCL / Metal provided by the system framework.
   # -----------------------------------------------------------------------
   build-macos-x86_64:
     name: Build (macOS, x86_64)
-    runs-on: macos-13
+    runs-on: macos-15-intel
 
     steps:
       - uses: actions/checkout@v6

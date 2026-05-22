@@ -79,14 +79,12 @@ impl BackendMiner {
         println!("[GPU] Backend: OpenCL");
         println!("[GPU] Kernel: {}", kernel_file);
         println!("[GPU] Available devices:");
-        let mut global_device_idx = 0;
         for (platform_idx, platform) in platforms.iter().enumerate() {
             let platform_name = platform.name().unwrap_or_else(|_| "<invalid platform>".to_string());
             let devices = Device::list_all(platform).map_err(MinerError::Ocl)?;
             for (device_idx, device) in devices.iter().enumerate() {
                 let device_name = device.name().map_err(MinerError::Ocl)?;
                 println!("  [{}{}] {}: {}", platform_idx, device_idx, platform_name, device_name);
-                global_device_idx += 1;
             }
         }
         let mut platform_device = None;
@@ -254,7 +252,6 @@ impl BackendMiner {
     pub fn list_device_names() -> Vec<String> {
         let platforms = Platform::list();
         let mut device_names = Vec::new();
-        let mut global_idx = 0;
         for (platform_idx, platform) in platforms.iter().enumerate() {
             let platform_name = platform.name().unwrap_or_else(|_| "<invalid platform>".to_string());
             let devices = Device::list_all(platform).unwrap_or(vec![]);
@@ -264,7 +261,6 @@ impl BackendMiner {
                     "[{}{}] {} - {}",
                     platform_idx, device_idx, platform_name, device_name
                 ));
-                global_idx += 1;
             }
         }
         device_names
@@ -347,7 +343,7 @@ impl BackendMiner {
             .map_err(MinerError::Ocl)?;
 
         // Clear output buffer
-        let mut clear_vec = vec![0u32; self.buffer.len()];
+        let clear_vec = vec![0u32; self.buffer.len()];
         self.buffer
             .write(&clear_vec)
             .enq()

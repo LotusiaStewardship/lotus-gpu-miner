@@ -1,4 +1,3 @@
-[workspace]
 # We don't publish to crates.io — releases are GitHub-only from tags
 publish = false
 

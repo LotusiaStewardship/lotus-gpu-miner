@@ -18,4 +18,4 @@ push-remote = "origin"
 # git-cliff so it uses the correct version for the unreleased commits.
 # We stage the file explicitly because cargo-release only commits
 # files it modified itself, not files changed by the hook.
-pre-release-hook = ["bash", "-c", "git-cliff -o CHANGELOG.md --tag v${NEW_VERSION} && git add CHANGELOG.md"]
+pre-release-hook = ["bash", "-c", "git-cliff -o ${WORKSPACE_ROOT}/CHANGELOG.md --tag v${NEW_VERSION} && git add ${WORKSPACE_ROOT}/CHANGELOG.md"]

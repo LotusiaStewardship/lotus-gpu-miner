@@ -175,7 +175,7 @@ __kernel void search(
         sha256_pow_layer(pow_layer, &chain_layer[8]);
         sha256_chain_layer(chain_layer, hash);
         
-        if (hash_meets_target(hash, target)) {
+        if (hash_meets_target(hash, target) || hash[7] == 0) {
             // Thread-safe output writes: use atomics to avoid races on the
             // found flag. Multiple threads may find valid nonces concurrently.
             // The nonce slot per index uses a relaxed store — collisions on

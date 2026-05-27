@@ -1264,13 +1264,8 @@ async fn mine_some_nonces(server: ServerRef) -> Result<()> {
     let (nonce, num_nonces_per_search) = tokio::task::spawn_blocking({
         let server = Arc::clone(&server);
         move || {
-            let log = server.log();
             let mut miner = server.miner.lock().unwrap();
             if !miner.has_nonces_left(&work) {
-                log.error(format!(
-                    "Error: Exhaustively searched nonces. This could be fixed by lowering \
-                           rpc_poll_interval."
-                ));
                 return Ok((None, 0));
             }
             miner
@@ -1296,7 +1291,17 @@ async fn mine_some_nonces(server: ServerRef) -> Result<()> {
             log.bug("BUG: Found nonce but no block! Contact the developers.");
         }
     }
-    block_state.current_work.nonce_idx += 1;
+
+    // Nonce space exhausted in the lower 32-bit search window — wrap back
+    // to 0 instead of stopping.  set_big_nonce at the top of the next
+    // invocation randomizes the upper 32 bits of nNonce (bytes 48-51),
+    // giving each wrap epoch a unique hash context for all 2³² nonces.
+    if num_nonces_per_search == 0 {
+        block_state.current_work.nonce_idx = 0;
+        return Ok(());
+    }
+
+    block_state.current_work.nonce_idx = block_state.current_work.nonce_idx.wrapping_add(1);
     server
         .metrics_nonces
         .fetch_add(num_nonces_per_search, Ordering::AcqRel);

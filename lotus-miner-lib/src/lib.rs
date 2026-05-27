@@ -1572,16 +1572,19 @@ mod tests {
         pending.insert(1, PendingRequestKind::Ping);
         share_timestamps.insert(1, now);
 
-        // Old entry (10 minutes old) — should be pruned
-        let old = now - std::time::Duration::from_secs(600);
+        // Old entry — should be pruned. Use checked_sub for Windows CI
+        // where Instant epoch is system boot time and uptime may be < 600s.
+        let old = now
+            .checked_sub(std::time::Duration::from_secs(600))
+            .unwrap_or_else(|| now - std::time::Duration::from_nanos(1));
         pending.insert(2, PendingRequestKind::Ping);
         share_timestamps.insert(2, old);
 
         // Entry in pending but missing from share_timestamps — should survive
         pending.insert(3, PendingRequestKind::Ping);
 
-        // Prune entries older than 300s
-        let deadline = now - std::time::Duration::from_secs(300);
+        // Deadline just past old — prunes entry 2, keeps entry 1 (at now)
+        let deadline = old + std::time::Duration::from_nanos(1);
         prune_pending(&mut pending, &mut share_timestamps, deadline);
 
         assert!(pending.contains_key(&1), "Fresh entry should survive");

@@ -233,7 +233,18 @@ impl BackendMiner {
         unsafe {
             cmd.enq().map_err(MinerError::Ocl)?;
         }
+        // Explicit flush+finish guarantees the kernel is submitted to the
+        // device and completes before we read results back. Without this,
+        // solo mining relied on the blocking read's implicit flush, which
+        // is unreliable on some Windows OpenCL implementations — especially
+        // under continuous back-to-back dispatch (the nonce wrap path from
+        // the HEAD~1 solo mining fix).  The stratum path already uses this
+        // pattern via its waiter thread (queue.finish() before and after
+        // the non-blocking read).
+        self.queue.flush().map_err(MinerError::Ocl)?;
+        self.queue.finish().map_err(MinerError::Ocl)?;
         self.buffer.read(&mut vec).enq().map_err(MinerError::Ocl)?;
+        self.queue.finish().map_err(MinerError::Ocl)?;
         if vec[0x80] != 0 {
             let mut header = work.header;
             for &nonce in &vec[..0x7f] {

@@ -230,12 +230,12 @@ impl BackendMiner {
                             break;
                         }
                     }
+                    log.debug(format!(
+                        "Candidate: nonce={}, hash={}",
+                        result_nonce,
+                        hex::encode(&candidate_hash)
+                    ));
                     if below_or_equal_target {
-                        log.debug(format!(
-                            "Candidate: nonce={}, hash={}",
-                            result_nonce,
-                            hex::encode(&candidate_hash)
-                        ));
                         return Ok(Some(result_nonce));
                     }
                 }

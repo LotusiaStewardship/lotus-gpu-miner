@@ -56,17 +56,17 @@
 |---------|-------------|-----------|-------------|--------------|
 | **Settings** | `lotus-miner-lib/src/settings.rs` | @LotusiaStewardship | `config`, `clap`, `bitcoinsuite-core::LotusAddress` | `ConfigSettings::load()`, `ConfigSettings` struct |
 | **Server** | `lotus-miner-lib/src/lib.rs` | @LotusiaStewardship | Settings, Miner, Stratum/RPC, Logging | `Server::from_config()`, `Server::run()`, `ServerRef` |
-| **Stratum** | `lotus-miner-lib/src/lib.rs` (inline) | @LotusiaStewardship | Miner, Logging, `bitcoinsuite-bitcoind-stratum` | `handle_stratum_session()`, `StratumJob`, `PendingWork` |
-| **RPC** | `lotus-miner-lib/src/lib.rs` (inline) | @LotusiaStewardship | `reqwest`, `serde_json`, Block | `get_work_rpc()`, `submit_work_rpc()` |
+| **Stratum** | `lotus-miner-lib/src/lib.rs` (inline) | @LotusiaStewardship | Miner, Logging, `bitcoinsuite-bitcoind-stratum` | `run_stratum_session()`, `StratumJob`, `PendingRequestKind` |
+| **RPC** | `lotus-miner-lib/src/lib.rs` (inline) | @LotusiaStewardship | `reqwest`, `serde_json`, Block | `update_next_block()`, `submit_block()` |
 | **Logging** | `lotus-miner-lib/src/lib.rs` (inline) | @LotusiaStewardship | `colored` | `Log` struct, `LogEntry`, severity levels |
-| **Miner** | `lotus-miner-lib/src/miner.rs` | @LotusiaStewardship | BackendMiner (OpenCL/Metal) | `Miner::new()`, `Miner::setup()`, `submit_work()`, `poll_results()` |
-| **OpenCL Backend** | `lotus-miner-lib/src/miner/opencl_backend.rs` | @LotusiaStewardship | `ocl`, kernels/*.cl | `BackendMiner::new()`, `submit_work()`, `poll_results()` |
-| **Metal Backend** | `lotus-miner-lib/src/miner/metal_backend.rs` | @LotusiaStewardship | `metal`, `block`, kernels/*.metal | `BackendMiner::new()`, `submit_work()`, `poll_results()` |
+| **Miner** | `lotus-miner-lib/src/miner.rs` | @LotusiaStewardship | BackendMiner (OpenCL/Metal) | `Miner::setup()`, `find_nonce()`, `submit_work()`, `poll_results()` |
+| **OpenCL Backend** | `lotus-miner-lib/src/miner/opencl_backend.rs` | @LotusiaStewardship | `ocl`, kernels/*.cl | `BackendMiner::setup()`, `find_nonce()`, `submit_work()`, `poll_results()` |
+| **Metal Backend** | `lotus-miner-lib/src/miner/metal_backend.rs` | @LotusiaStewardship | `metal`, `block`, kernels/*.metal | `BackendMiner::setup()`, `find_nonce()`, `submit_work()`, `poll_results()` |
 | **Hashing** | `lotus-miner-lib/src/sha256.rs` | @LotusiaStewardship | `sha2` | `lotus_hash(header: &[u8; 160]) -> [u8; 32]` |
 | **Block** | `lotus-miner-lib/src/block.rs` | @LotusiaStewardship | `hex`, `serde` | `create_block()`, `Block { header, body, target }` |
 | **GUI** | `lotus-miner-gui/src/app.rs` | @LotusiaStewardship | `eframe`, `egui`, `clipboard`, Server | `MinerApp::load()`, `update()` |
 | **CLI** | `lotus-miner-cli/src/main.rs` | @LotusiaStewardship | Server | `main()` → `Server::from_config().run()` |
-| **GPU Kernels** | `kernels/` | @LotusiaStewardship | OpenCL/Metal runtime | `lotus_miner()` kernel function signature |
+| **GPU Kernels** | `kernels/` | @LotusiaStewardship | OpenCL/Metal runtime | `search()` kernel function signature |
 
 ## Shared Kernel
 

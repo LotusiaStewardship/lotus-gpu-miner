@@ -48,9 +48,10 @@ Created by `create_block()` from `RawUnsolvedBlockAndTarget` (RPC response).
 | `mine_to_address` | `String` | (none) | Mining payout address |
 | `kernel_size` | `i64` | `21` | GPU kernel size (log2) |
 | `gpu_index` | `i64` | `0` | GPU device index |
-| `stratum_url` | `String` | (none) | Stratum pool URL (enables stratum mode when set) |
-| `stratum_worker_name` | `String` | (none) | Stratum worker name |
-| `stratum_password` | `String` | `"x"` | Stratum worker password |
+| `stratum_url` | `Option<String>` | (none) | Stratum pool URL (enables stratum mode when set) |
+| `stratum_worker_name` | `Option<String>` | (none) | Stratum worker name |
+| `stratum_password` | `Option<String>` | `"x"` | Stratum worker password |
+| `no_color` | `bool` | `false` | Disable colored terminal output |
 
 ### `MiningSettings` (miner.rs)
 

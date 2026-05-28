@@ -57,9 +57,10 @@ pub struct ConfigSettings {
     pub mine_to_address: String,
     pub kernel_size: i64,
     pub gpu_index: i64,
-    pub stratum_url: String,
-    pub stratum_worker_name: String,
-    pub stratum_password: String,
+    pub stratum_url: Option<String>,
+    pub stratum_worker_name: Option<String>,
+    pub stratum_password: Option<String>,
+    pub no_color: bool,
 }
 ```
 

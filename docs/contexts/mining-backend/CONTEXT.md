@@ -23,27 +23,40 @@
 ```
 miner.rs                           — Miner struct (platform-independent interface)
   ├── FoundShare                   — Result type for share submission
-  ├── Work                         — Work unit (header data + job_id + target)
+  ├── Work                         — Work unit (header + target + nonce_idx)
   ├── MiningSettings               — GPU configuration
-  ├── Miner::new()                 — Create from settings
-  ├── Miner::setup()               — Reinitialize with new settings
-  ├── Miner::submit_work()         — Dispatch work to GPU
-  ├── Miner::poll_results()        — Poll GPU for completed work
+  ├── Miner::setup()               — Initialize with new settings (replaces new())
+  ├── Miner::list_device_names()   — Enumerate available GPU devices
+  ├── Miner::has_nonces_left()     — Check if lower 32-bit nonce window remains
+  ├── Miner::submit_work()         — Dispatch work to GPU (stratum path)
+  ├── Miner::poll_results()        — Poll GPU for completed shares (stratum path)
+  ├── Miner::find_nonce()          — Synchronous search (solo path)
+  ├── Miner::is_busy()             — Check if GPU dispatch is in flight
+  ├── Miner::reset()               — Clear in-flight state (stratum reconnect)
+  ├── Miner::set_current_job_id()  — Set active job for stale detection
   ├── Miner::set_intensity()       — Adjust kernel intensity
   └── Miner::update_gpu_index()    — Switch GPU device
 
 opencl_backend.rs                  — OpenCL BackendMiner (Linux/Windows)
-  ├── InFlight                     — Per-dispatch state (completion flag, job_id)
-  ├── BackendMiner::new()          — Init OpenCL context, program, kernel
-  ├── BackendMiner::submit_work()  — Enqueue kernel, return immediately
-  ├── BackendMiner::poll_results() — Check completion flag, read output
+  ├── InFlight                     — Per-dispatch state (completion flag, job_id, target)
+  ├── BackendMiner::setup()        — Init OpenCL context, program, kernel
+  ├── BackendMiner::find_nonce()   — Synchronous dispatch + read (solo path)
+  ├── BackendMiner::submit_work()  — Non-blocking dispatch with waiter thread (stratum path)
+  ├── BackendMiner::poll_results() — Check completion flag, read output, CPU-verify
+  ├── BackendMiner::is_busy()      — Check in-flight dispatch
+  ├── BackendMiner::reset()        — Clear state and abort waiter thread
+  ├── BackendMiner::set_current_job_id() — Set active job for stale discard
   └── BackendMiner::wait_for_completion() — #[cfg(test)] blocking wrapper
 
 metal_backend.rs                   — Metal BackendMiner (macOS)
-  ├── InFlight                     — Per-dispatch state (completion flag, job_id)
-  ├── BackendMiner::new()          — Init Metal device, library, pipeline
-  ├── BackendMiner::submit_work()  — Enqueue compute command, return immediately
-  ├── BackendMiner::poll_results() — Check completion flag, read output
+  ├── InFlight                     — Per-dispatch state (completion flag, job_id, target)
+  ├── BackendMiner::setup()        — Init Metal device, library, pipeline
+  ├── BackendMiner::find_nonce()   — Synchronous dispatch + read (solo path)
+  ├── BackendMiner::submit_work()  — Non-blocking dispatch with completion handler
+  ├── BackendMiner::poll_results() — Check completion flag, read output, CPU-verify
+  ├── BackendMiner::is_busy()      — Check in-flight dispatch
+  ├── BackendMiner::reset()        — Clear state and re-create command queue
+  ├── BackendMiner::set_current_job_id() — Set active job for stale discard
   └── BackendMiner::wait_for_completion() — #[cfg(test)] blocking wrapper
 ```
 
@@ -60,14 +73,20 @@ metal_backend.rs                   — Metal BackendMiner (macOS)
 ```rust
 // Public API (miner.rs)
 impl Miner {
-    pub fn new(settings: MiningSettings) -> Result<Self>;
     pub fn setup(settings: MiningSettings) -> Result<Self>;
-    pub fn submit_work(&mut self, work: &Work);
-    pub fn poll_results(&mut self) -> Vec<FoundShare>;
+    pub fn list_device_names() -> Vec<String>;
+    pub fn has_nonces_left(&self, work: &Work) -> bool;
+    pub fn num_nonces_per_search(&self) -> u64;
+    pub fn submit_work(&mut self, work: &Work, job_id: &str, extranonce2: &str,
+                       ntime: &str, on_complete: Box<dyn Fn() + Send + 'static>)
+        -> Result<()>;
+    pub fn poll_results(&mut self, log: &Log) -> Result<Option<FoundShare>>;
+    pub fn find_nonce(&mut self, work: &Work, log: &Log) -> Result<Option<u64>>;
+    pub fn is_busy(&self) -> bool;
+    pub fn reset(&mut self);
+    pub fn set_current_job_id(&mut self, job_id: &str);
     pub fn set_intensity(&mut self, intensity: i32);
     pub fn update_gpu_index(&mut self, gpu_index: i64) -> Result<()>;
-    pub fn sleep_ms(&self) -> u32;
-    pub fn num_nonces_per_search(&self) -> u64;
 }
 ```
 

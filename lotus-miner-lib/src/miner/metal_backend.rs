@@ -43,7 +43,6 @@ pub struct BackendMiner {
     header_buffer: Buffer,
     output_buffer: Buffer,
     offset_buffer: Buffer,
-    target_buffer: Buffer,
     in_flight: Option<InFlight>,
     /// The job_id that the stratum loop considers active.
     /// Compared against in_flight.job_id at poll time to detect stale dispatches.
@@ -111,16 +110,12 @@ impl BackendMiner {
         // offset_buffer: 1 u32 (4 bytes)
         let offset_buffer = device.new_buffer(4, MTLResourceOptions::StorageModeShared);
 
-        // target_buffer: 8 u32s (32 bytes) for target
-        let target_buffer = device.new_buffer(32, MTLResourceOptions::StorageModeShared);
-
         Ok(BackendMiner {
             command_queue,
             pipeline_state,
             header_buffer,
             output_buffer,
             offset_buffer,
-            target_buffer,
             in_flight: None,
             current_job_id: String::new(),
         })
@@ -168,15 +163,6 @@ impl BackendMiner {
             std::ptr::write(self.offset_buffer.contents() as *mut u32, base);
         }
 
-        // Write target to buffer (already in little-endian format)
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                work.target.as_ptr() as *const _,
-                self.target_buffer.contents() as *mut _,
-                32,
-            );
-        }
-
         // Clear output buffer
         unsafe {
             std::ptr::write_bytes(self.output_buffer.contents() as *mut u8, 0, 1024);
@@ -189,7 +175,6 @@ impl BackendMiner {
         encoder.set_buffer(0, Some(&self.offset_buffer), 0);
         encoder.set_buffer(1, Some(&self.header_buffer), 0);
         encoder.set_buffer(2, Some(&self.output_buffer), 0);
-        encoder.set_buffer(3, Some(&self.target_buffer), 0);
 
         // Dispatch compute kernel
         let kernel_size = settings.kernel_size as u64;
@@ -294,11 +279,6 @@ impl BackendMiner {
                 84,
             );
             std::ptr::write(self.offset_buffer.contents() as *mut u32, base);
-            std::ptr::copy_nonoverlapping(
-                work.target.as_ptr() as *const _,
-                self.target_buffer.contents() as *mut _,
-                32,
-            );
             std::ptr::write_bytes(self.output_buffer.contents() as *mut u8, 0, 1024);
         }
 
@@ -309,7 +289,6 @@ impl BackendMiner {
         encoder.set_buffer(0, Some(&self.offset_buffer), 0);
         encoder.set_buffer(1, Some(&self.header_buffer), 0);
         encoder.set_buffer(2, Some(&self.output_buffer), 0);
-        encoder.set_buffer(3, Some(&self.target_buffer), 0);
 
         let kernel_size = settings.kernel_size as u64;
         let threads_per_grid = MTLSize::new(kernel_size, 1, 1);

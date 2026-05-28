@@ -61,7 +61,6 @@ pub struct BackendMiner {
     search_kernel: Kernel,
     header_buffer: Buffer<u32>,
     buffer: Buffer<u32>,
-    target_buffer: Buffer<u32>,
     queue: Queue,
     in_flight: Option<InFlight>,
     /// The job_id that the stratum loop considers active.
@@ -147,11 +146,6 @@ impl BackendMiner {
             .queue(queue.clone())
             .build()
             .map_err(MinerError::Ocl)?;
-        let target_buffer = Buffer::builder()
-            .len(8)
-            .queue(queue.clone())
-            .build()
-            .map_err(MinerError::Ocl)?;
         let mut kernel_builder = Kernel::builder();
         kernel_builder
             .program(&program)
@@ -161,14 +155,12 @@ impl BackendMiner {
             .arg_named("offset", 0u32)
             .arg_named("partial_header", None::<&Buffer<u32>>)
             .arg_named("output", None::<&Buffer<u32>>)
-            .arg_named("target", None::<&Buffer<u32>>)
             .build()
             .map_err(MinerError::Ocl)?;
         Ok(BackendMiner {
             search_kernel,
             buffer,
             header_buffer,
-            target_buffer,
             queue,
             in_flight: None,
             current_job_id: String::new(),
@@ -212,16 +204,6 @@ impl BackendMiner {
             .map_err(MinerError::Ocl)?;
         self.search_kernel
             .set_arg("offset", base)
-            .map_err(MinerError::Ocl)?;
-
-        // Write target to buffer (convert to u32 array for OpenCL)
-        let target_u32: [u32; 8] = unsafe { std::mem::transmute_copy(&work.target) };
-        self.target_buffer
-            .write(&target_u32[..])
-            .enq()
-            .map_err(MinerError::Ocl)?;
-        self.search_kernel
-            .set_arg("target", &self.target_buffer)
             .map_err(MinerError::Ocl)?;
 
         let mut vec = vec![0; self.buffer.len()];
@@ -365,17 +347,6 @@ impl BackendMiner {
             .map_err(MinerError::Ocl)?;
         self.search_kernel
             .set_arg("offset", base)
-            .map_err(MinerError::Ocl)?;
-
-        // Write target to buffer
-        let target_u32: [u32; 8] =
-            unsafe { std::mem::transmute_copy(&work.target) };
-        self.target_buffer
-            .write(&target_u32[..])
-            .enq()
-            .map_err(MinerError::Ocl)?;
-        self.search_kernel
-            .set_arg("target", &self.target_buffer)
             .map_err(MinerError::Ocl)?;
 
         // Clear output buffer
